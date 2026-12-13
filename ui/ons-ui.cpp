@@ -98,7 +98,7 @@ static constexpr long long kLongPressMs = 800;
 
 /* 二进制自己报版本。更新外挂时"文件存在"不等于"文件是新的"，
  * 屏幕和日志里能读到版本号，才不用在 PC 上猜时间戳。 */
-static constexpr const char *kUiVersion = "ons-ui 2026-12-13.7";
+static constexpr const char *kUiVersion = "ons-ui 2026-12-13.8";
 
 /* 字号只允许 12 的倍数：Fusion Pixel 是 12px 设计的像素字体，
  * 12/24/36 是整数倍放大，锐利；14/15/17/18 这类会糊。 */
@@ -341,6 +341,23 @@ static void logOtherInstances() {
     if (!found) LOGF("  没有其它 ons 进程在跑\n");
 }
 #endif
+
+/* 引擎自己的报错在 last-run.log 里，抄一份进 ui.log —— 用户只需要发一个文件 */
+static void dumpTail(const std::string &path, int maxLines) {
+    std::ifstream f(path.c_str(), std::ios::binary);
+    if (!f) { LOGF("（没有 %s）\n", path.c_str()); return; }
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(f, line)) {
+        lines.push_back(line);
+        if (int(lines.size()) > maxLines * 4) lines.erase(lines.begin(), lines.begin() + maxLines * 2);
+    }
+    if (lines.empty()) { LOGF("（%s 是空的）\n", path.c_str()); return; }
+    size_t from = lines.size() > size_t(maxLines) ? lines.size() - maxLines : 0;
+    LOGF("--- last-run.log（最后 %d 行）---\n", int(lines.size() - from));
+    for (size_t i = from; i < lines.size(); ++i) LOGF("  %s\n", lines[i].c_str());
+    LOGF("--- 结束 ---\n");
+}
 
 static std::string findFont() {
     const std::string paths[] = {
@@ -698,6 +715,9 @@ int main(int argc, char **argv) {
         if (!std::freopen(logWhere.c_str(), "a", stderr))
             LOGF("warn: ui.log 打不开（%s）\n", uiLog.c_str());
     }
+    /* 无缓冲：launch 分支最后是 execv 换进程，stdio 缓冲不会自动 flush，
+     * 全缓冲模式下「启动：xxx」这类关键行会整段消失。 */
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
     /* 卡根镜像：用户每次只能捞到卡根那份日志，内容就写到这里 */
     {
         const char *cands[] = {"/roms/ons-ui.log", "/data/roms/ons-ui.log"};
@@ -1274,13 +1294,21 @@ int main(int argc, char **argv) {
 
             std::string encArg = "--enc:" + (g.hasEnc ? g.enc : cfg.enc);
             const std::string engine = dataPath("onsyuri");
-            std::string cmd = "BANANA_STRETCH=" + std::string(cfg.stretch ? "1" : "0") +
+            /* 一定要先 cd 进游戏目录：ONS 是拿 cwd 去开 0.txt / nscript.dat /
+             * arc.nsa 的，cwd 还在 roms/ports 时引擎第一件事就是打不开脚本，
+             * 立刻退出 —— 表现出来就是「进游戏闪退」。 */
+            const std::string runLog = dataPath("last-run.log");
+            std::string cmd = "cd \"" + g.path + "\" && "
+                              "BANANA_STRETCH=" + std::string(cfg.stretch ? "1" : "0") +
                               " BANANA_BOTTOM_HUD=" + std::string(cfg.bottomHud ? "1" : "0") +
                               " \"" + engine + "\" " + encArg +
-                              " \"" + g.path + "\" >\"" + dataPath("last-run.log") + "\" 2>&1";
+                              " \"" + g.path + "\" >\"" + runLog + "\" 2>&1";
             LOGF("执行：%s\n", cmd.c_str());
             int rc = ::system(cmd.c_str());
-            LOGF("onsyuri exited with %d\n", WEXITSTATUS(rc));
+            const int code = WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+            LOGF("onsyuri exited with %d%s\n", code,
+                 WIFSIGNALED(rc) ? "（被信号杀掉）" : "");
+            dumpTail(runLog, 60);
 
             /* 回来之后重新拿 DRM 画列表 —— M0 先直接重启自己最简单可靠 */
             ::system("sync");
