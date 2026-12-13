@@ -18,7 +18,10 @@
  */
 #include "display_banana.h"
 
-#include <SDL.h>
+/* 跟引擎保持一致：非 Android 一律 <SDL2/SDL.h>。
+ * 写成 <SDL.h> 在 x86_64 上碰巧能过（/usr/include 在默认搜索路径），
+ * 但交叉编译时只有 $SYSROOT/include 在路径里，<SDL.h> 就找不到了。 */
+#include <SDL2/SDL.h>
 
 #include <atomic>
 #include <cerrno>
