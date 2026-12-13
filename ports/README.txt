@@ -1,14 +1,12 @@
 BananaOS ONScripter 双屏版
 ==========================
 
-安装（免刷机，两步）
-1. 把整个 ons 文件夹放到 TF 卡「数据分区根目录」，最终路径必须是 /data/ons/
-   放完后 /data 下面应该直接看到 ons/，不是 roms/ports/ons/
-2. 把 ons/ONS模拟器.sh 复制到 roms/ports/
+安装（免刷机）
+把 zip 整个解压到 TF 卡「数据分区根目录」就行 —— 解出来的 ons/ 和 roms/ 并排。
+入口脚本 roms/ports/ONS模拟器.sh 会在里面。
 
-  ⚠ 最常见的错：把 zip 整个解到 roms/ports 里，变成 roms/ports/ons/ons-ui，
-    启动器找不到就闪退。现在脚本会自己找到这种放错的位置并建软链纠正，
-    zip 根目录也带了一份入口脚本，所以整个解到 roms/ports 也能直接用。
+  解到 roms/ports 里也可以：启动器以自己所在的目录为准，不再要求 /data/ons。
+  （以前二进制写死 /data/ons，放错一层就闪退；现在不会了）
 
 游戏放这里：/roms/ons/<游戏名>/
   一个游戏一个文件夹，里面要有 0.txt 或 nscript.dat 或 arc.nsa
@@ -38,10 +36,11 @@ BananaOS ONScripter 双屏版
   系统里都有，不用额外装
 
 日志（闪退先看这个）
-  roms/ons-launch.log     入口脚本日志：找到的目录、退出码、下面两个日志都会抄进来
-  /data/ons/ui.log        启动器自己的日志，闪退原因都写在这
-  /data/ons/last-run.log  引擎的输出
-  /data/ons/config.ini    设置
+  roms/ons-launch.log     入口脚本日志：找到的目录、退出码、两个子日志都会抄进来
+  ons/ui.log              启动器自己的日志（在 ons 目录里，跟 ons-ui 并排）
+  ons/last-run.log        引擎的输出
+  ons/config.ini          设置
+  以上都跟着 ons/ 走，不再固定写 /data/ons
 
 已知限制（M0）
   下屏在游戏运行时还是静态面板，存档/回顾信息要 M1 才接

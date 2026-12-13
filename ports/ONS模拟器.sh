@@ -19,7 +19,7 @@ case "$0" in
 esac
 [ -n "$SCRIPT_DIR" ] || SCRIPT_DIR=$(pwd)
 
-LOG=/data/ons/launch.log
+LOG=/data/ons/launch.log   # 找到 ons 目录后会改到它下面（那里一定可写）
 # 卡根目录：拔卡插电脑直接能看到，这是唯一可靠的回报通道
 CARDLOG=/roms/ons-launch.log
 [ -w /roms ] || CARDLOG=/data/roms/ons-launch.log
@@ -67,10 +67,17 @@ if [ -n "$ONS_ROOT" ] && [ "$ONS_ROOT" != "/data/ons" ]; then
     if [ "$fixed" != no ]; then
         logc "  已修好（$fixed）：/data/ons -> $ONS_ROOT"
     else
-        logc "  没能修好（/data/ons 已被占用），仍直接用 $ONS_ROOT 启动"
-        logc "  注意：字体/设置/日志可能写不进去，界面可能报找不到字体"
+        logc "  没建软链（/data/ons 已被别的东西占用）—— 不影响启动，"
+        logc "  新版 ons-ui 以自己所在的目录为准，不再依赖 /data/ons"
+        logc "  /data/ons 实况（下次一看就知道被什么占了）："
+        { ls -ld /data/ons 2>&1; ls -la /data/ons 2>&1 | head -8; } | while read -r l; do
+            logc "    $l"
+        done
     fi
 fi
+
+# 日志优先写在 ons 自己的目录下：/data/ons 可能被别的东西占着，写不进去
+[ -n "$ONS_ROOT" ] && [ -d "$ONS_ROOT" ] && LOG="$ONS_ROOT/launch.log"
 
 UI=${ONS_ROOT:-/data/ons}/ons-ui
 ENGINE=${ONS_ROOT:-/data/ons}/onsyuri
@@ -82,6 +89,13 @@ log "ENGINE=$ENGINE  exists=$([ -f "$ENGINE" ] && echo yes || echo NO)"
 log "FONT=$([ -f "$ASSET_ROOT/assets/fusion-pixel-12px-proportional-zh_hans.ttf" ] && echo yes || echo NO)"
 
 chmod +x "$UI" "$ENGINE" 2>/dev/null
+
+# 游戏放没放、放对没放对，一次看全（闪退九成是这一步没做）
+for d in /roms/ons /data/roms/ons "${ONS_ROOT:-/data/ons}/games"; do
+    [ -d "$d" ] || { log "游戏目录 $d 不存在"; continue; }
+    log "游戏目录 $d ："
+    { ls -1 "$d" 2>&1 | head -12; } | while read -r l; do log "    $l"; done
+done
 
 # 文件权限和架构一眼能看出来，省一轮来回
 { ls -l "$UI" "$ENGINE" 2>&1; } | while read -r l; do log "  $l"; done
@@ -101,12 +115,14 @@ if [ ! -f "$UI" ]; then
 fi
 
 # 引擎输出单独落一份，界面闪退时能分开看是界面挂了还是引擎挂了
-"$UI" >> "$LOG" 2>&1
+# stderr 另外再接一份到卡日志：万一 ui.log 打不开，这里还有字可看
+"$UI" >> "$LOG" 2>> "$CARDLOG"
 rc=$?
 log "ons-ui exit rc=$rc"
 # 把启动器自己的日志也抄到卡上，闪退原因就在里面
-if [ -f /data/ons/ui.log ]; then
-    log "--- ons-ui.log ---"
-    tail -60 /data/ons/ui.log 2>/dev/null | while read -r l; do log "  $l"; done
-fi
+for f in "${ONS_ROOT:-/data/ons}/ui.log" /data/ons/ui.log /tmp/ons-ui.log; do
+    [ -f "$f" ] || continue
+    log "--- ui.log ($f) ---"
+    tail -n 80 "$f" 2>/dev/null | while read -r l; do log "  $l"; done
+done
 exit $rc

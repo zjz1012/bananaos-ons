@@ -87,7 +87,7 @@ static constexpr long long kLongPressMs = 800;
 
 /* 二进制自己报版本。更新外挂时"文件存在"不等于"文件是新的"，
  * 屏幕和日志里能读到版本号，才不用在 PC 上猜时间戳。 */
-static constexpr const char *kUiVersion = "ons-ui 2026-12-13.5";
+static constexpr const char *kUiVersion = "ons-ui 2026-12-13.6";
 
 /* 字号只允许 12 的倍数：Fusion Pixel 是 12px 设计的像素字体，
  * 12/24/36 是整数倍放大，锐利；14/15/17/18 这类会糊。 */
@@ -264,15 +264,82 @@ struct Font {
     }
 };
 
+// ---------------------------------------------------------------- 数据目录
+// 原先二进制里写死 /data/ons：用户把 ons/ 放成 roms/ports/ons，而 /data/ons
+// 又被别的东西占着（mkdir 失败），结果 ui.log 打不开、字体也找不到，
+// 上机表现是 rc=1 且日志里一行输出都没有，等于把现场全丢了。
+// 现在一律以「二进制自己所在的目录」为准，/data/ons 只作 fallback。
+static std::string gDataDir = "/data/ons";
+
+static std::string exeDir(const char *argv0) {
+    char buf[4096];
+    ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    std::string p;
+    if (n > 0) {
+        buf[n] = 0;
+        p = buf;
+    } else if (argv0 && *argv0 == '/') {
+        p = argv0;
+    }
+    if (p.empty()) return "";
+    auto slash = p.find_last_of('/');
+    if (slash == std::string::npos) return "";
+    return p.substr(0, slash);
+}
+
+static bool isDir(const std::string &d) {
+    struct stat sb;
+    return stat(d.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode);
+}
+
+static void initDataDir(const char *argv0) {
+    const std::string self = exeDir(argv0);
+    const std::string selfAssets = self + "/assets";
+    if (!self.empty() && isDir(selfAssets)) { gDataDir = self; return; }
+    if (isDir("/data/ons/assets")) { gDataDir = "/data/ons"; return; }
+    // 两边都没有 assets：优先自身目录 —— 那里一定能写日志，把问题写清楚
+    gDataDir = self.empty() ? std::string("/data/ons") : self;
+}
+
+static std::string dataPath(const std::string &rel) { return gDataDir + "/" + rel; }
+
+/* 上一次异常退出（比如 execv 自我重启循环）可能留下进程占着 DRM，
+ * 表现就是这次 open("/dev/dri/card0") 失败、rc=1 却看不出原因。
+ * 把同名的其它进程列出来，一眼能判断。 */
+#ifndef PREVIEW_ONLY
+static void logOtherInstances() {
+    DIR *d = opendir("/proc");
+    if (!d) return;
+    const int self = getpid();
+    int found = 0;
+    while (auto *e = readdir(d)) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        int pid = atoi(e->d_name);
+        if (pid == self) continue;
+        std::string p = std::string("/proc/") + e->d_name + "/cmdline";
+        std::ifstream f(p.c_str(), std::ios::binary);
+        if (!f) continue;
+        std::string cmd((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        for (auto &ch : cmd) if (ch == '\0') ch = ' ';
+        if (cmd.find("ons-ui") == std::string::npos && cmd.find("onsyuri") == std::string::npos)
+            continue;
+        fprintf(stderr, "  还在跑的同名进程 pid=%d cmd=%s\n", pid, cmd.c_str());
+        ++found;
+    }
+    closedir(d);
+    if (!found) fprintf(stderr, "  没有其它 ons 进程在跑\n");
+}
+#endif
+
 static std::string findFont() {
-    const char *paths[] = {
+    const std::string paths[] = {
+        dataPath("assets/fusion-pixel-12px-proportional-zh_hans.ttf"),
         "/data/ons/assets/fusion-pixel-12px-proportional-zh_hans.ttf",
         "/usr/share/banana/rnds/fonts/fusion-pixel-12px-proportional-zh_hans.ttf",
         "assets/fusion-pixel-12px-proportional-zh_hans.ttf",
-        "ui/assets/rnds/fonts/fusion-pixel-12px-proportional-zh_hans.ttf",
     };
     struct stat sb;
-    for (auto p : paths) if (stat(p, &sb) == 0) return p;
+    for (const auto &p : paths) if (stat(p.c_str(), &sb) == 0) return p;
     return paths[0];
 }
 
@@ -296,7 +363,7 @@ struct SysInfo {
     bool compatible = true;
 };
 
-static const char *kConfigPath = "/data/ons/config.ini";
+static std::string configPath() { return dataPath("config.ini"); }
 
 static SysInfo querySys() {
     SysInfo s;
@@ -319,7 +386,7 @@ static SysInfo querySys() {
 
 static Config loadConfig() {
     Config c;
-    std::ifstream f(kConfigPath);
+    std::ifstream f(configPath().c_str());
     std::string line;
     while (std::getline(f, line)) {
         auto eq = line.find('=');
@@ -334,8 +401,8 @@ static Config loadConfig() {
 }
 
 static void saveConfig(const Config &c) {
-    ::system("mkdir -p /data/ons 2>/dev/null");
-    std::ofstream f(kConfigPath, std::ios::trunc);
+    ::mkdir(gDataDir.c_str(), 0755);
+    std::ofstream f(configPath().c_str(), std::ios::trunc);
     f << "enc=" << c.enc << "\n"
       << "stretch=" << (c.stretch ? 1 : 0) << "\n"
       << "bottom_hud=" << (c.bottomHud ? 1 : 0) << "\n"
@@ -382,6 +449,7 @@ static void scanInto(const std::string &root, std::vector<Game> &out) {
 static std::vector<Game> scanGames(const Config &c) {
     std::vector<Game> games;
     scanInto(c.root, games);
+    if (c.root != gDataDir) scanInto(gDataDir, games);
     if (c.root != "/data/ons") scanInto("/data/ons", games);
     std::sort(games.begin(), games.end(),
               [](const Game &a, const Game &b) { return a.name < b.name; });
@@ -606,15 +674,24 @@ static void savePPM(const Canvas &cv, const std::string &path) {
 
 // ---------------------------------------------------------------- main
 int main(int argc, char **argv) {
+    initDataDir(argc > 0 ? argv[0] : nullptr);
 #ifndef PREVIEW_ONLY
     /* Ports 起的进程看不到 stdout/stderr，闪退就等于什么都没留下。
      * 先把 stderr 落盘：后面每一步失败都能追到原因。
      * 用追加模式 —— execv 重启自己时不会把上一次的现场抹掉。 */
-    ::mkdir("/data/ons", 0755);
-    if (!std::freopen("/data/ons/ui.log", "a", stderr))
-        std::fprintf(stderr, "warn: can not open /data/ons/ui.log\n");
+    ::mkdir(gDataDir.c_str(), 0755);
+    const std::string uiLog = dataPath("ui.log");
+    std::string logWhere = uiLog;
+    if (!std::freopen(uiLog.c_str(), "a", stderr)) {
+        logWhere = "/tmp/ons-ui.log";
+        if (!std::freopen(logWhere.c_str(), "a", stderr))
+            std::fprintf(stderr, "warn: ui.log 打不开（%s）\n", uiLog.c_str());
+    }
     std::fprintf(stderr, "\n=== ons-ui start %lld (%s) ===\n",
                  static_cast<long long>(std::time(nullptr)), kUiVersion);
+    std::fprintf(stderr, "exeDir=%s\ndataDir=%s\nlog=%s\n",
+                 exeDir(argc > 0 ? argv[0] : nullptr).c_str(),
+                 gDataDir.c_str(), logWhere.c_str());
 #endif
 
     Font font;
@@ -622,7 +699,8 @@ int main(int argc, char **argv) {
     if (!font.load(fontPath)) {
         std::fprintf(stderr, "FATAL: 字体加载失败: %s\n", fontPath.c_str());
         std::fprintf(stderr, "  修法: 把 fusion-pixel-12px-proportional-zh_hans.ttf\n"
-                             "        放到 /data/ons/assets/ 下面（要带 assets 这一层）\n");
+                             "        放到 %s/assets/ 下面（要带 assets 这一层）\n",
+                     gDataDir.c_str());
         return 2;
     }
     std::fprintf(stderr, "font ok: %s\n", fontPath.c_str());
@@ -680,9 +758,34 @@ int main(int argc, char **argv) {
     SysInfo sys = querySys();
 
     /* ---- 手写一遍 DRM 初始化，退出时能把 CRTC 还回去 ---- */
+    fprintf(stderr, "euid=%d\n", int(geteuid()));
+    logOtherInstances();
+    int drmErrno0 = 0, drmErrno1 = 0;
     int drmFd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
-    if (drmFd < 0) drmFd = open("/dev/dri/card1", O_RDWR | O_CLOEXEC);
-    if (drmFd < 0) { fprintf(stderr, "no drm device\n"); return 1; }
+    if (drmFd < 0) drmErrno0 = errno;
+    if (drmFd < 0) {
+        drmFd = open("/dev/dri/card1", O_RDWR | O_CLOEXEC);
+        if (drmFd < 0) drmErrno1 = errno;
+    }
+    if (drmFd < 0) {
+        /* 打不开要能自证：errno + /dev/dri 实况 + 谁还开着它 */
+        fprintf(stderr, "FATAL: 两个 card 都打不开 card0=%s card1=%s\n",
+                strerror(drmErrno0), strerror(drmErrno1));
+        if (DIR *dd = opendir("/dev/dri")) {
+            while (auto *e = readdir(dd)) {
+                if (e->d_name[0] == '.') continue;
+                std::string p = std::string("/dev/dri/") + e->d_name;
+                struct stat sb;
+                if (stat(p.c_str(), &sb) == 0)
+                    fprintf(stderr, "  /dev/dri/%s mode=%04o\n", e->d_name,
+                            unsigned(sb.st_mode & 07777));
+            }
+            closedir(dd);
+        } else {
+            fprintf(stderr, "  /dev/dri 打不开: %s\n", strerror(errno));
+        }
+        return 1;
+    }
     int masterRc = drmSetMaster(drmFd);
     fprintf(stderr, "drm fd=%d setMaster=%d%s%s\n", drmFd, masterRc,
             masterRc ? " " : "", masterRc ? strerror(errno) : "");
@@ -717,6 +820,7 @@ int main(int argc, char **argv) {
     drmModeRes *res = drmModeGetResources(drmFd);
     if (!res) {
         fprintf(stderr, "FATAL: drmModeGetResources: %s\n", strerror(errno));
+        logOtherInstances();
         return 1;
     }
     fprintf(stderr, "connectors=%d crtcs=%d\n", res->count_connectors, res->count_crtcs);
@@ -1018,7 +1122,7 @@ int main(int argc, char **argv) {
         } else if (settingSel == 2) {
             cfg.bottomHud = !cfg.bottomHud;
         } else {
-            const char *roots[] = {"/roms/ons", "/data/ons", "/roms"};
+            const char *roots[] = {"/roms/ons", "/data/roms/ons", "/roms"};
             int i = 0;
             for (int j = 0; j < 3; ++j) if (cfg.root == roots[j]) i = j;
             cfg.root = roots[(i + (fwd ? 1 : 2)) % 3];
@@ -1153,10 +1257,12 @@ int main(int argc, char **argv) {
             close(drmFd);
 
             std::string encArg = "--enc:" + (g.hasEnc ? g.enc : cfg.enc);
+            const std::string engine = dataPath("onsyuri");
             std::string cmd = "BANANA_STRETCH=" + std::string(cfg.stretch ? "1" : "0") +
                               " BANANA_BOTTOM_HUD=" + std::string(cfg.bottomHud ? "1" : "0") +
-                              " /data/ons/onsyuri " + encArg +
-                              " \"" + g.path + "\" >/data/ons/last-run.log 2>&1";
+                              " \"" + engine + "\" " + encArg +
+                              " \"" + g.path + "\" >\"" + dataPath("last-run.log") + "\" 2>&1";
+            fprintf(stderr, "执行：%s\n", cmd.c_str());
             int rc = ::system(cmd.c_str());
             fprintf(stderr, "onsyuri exited with %d\n", WEXITSTATUS(rc));
 
