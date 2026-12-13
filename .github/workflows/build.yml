@@ -280,7 +280,15 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: 取上游源码
-        run: git clone --depth 1 --branch "$ONSYURI_TAG" "$ONSYURI_REPO" upstream
+        run: |
+          # ★ 必须带子模块：libretro 构建要用 deps/SDL_ttf/external/freetype
+          #   和 deps/bzip2/bz_version.h.in，这两个都是 git submodule，
+          #   只 clone 主仓会 CMake 直接报 "not an existing directory"。
+          git clone --depth 1 --branch "$ONSYURI_TAG" --recurse-submodules \
+            "$ONSYURI_REPO" upstream
+          ls upstream/src/onsyuri_libretro/deps/SDL_ttf/external/freetype | head -5
+          test -f upstream/src/onsyuri_libretro/deps/bzip2/bz_version.h.in \
+            || { echo "FAIL: 子模块没拉全（bz_version.h.in 缺失）"; exit 1; }
 
       - name: 装交叉工具链
         run: |
@@ -632,16 +640,23 @@ jobs:
           k=$(unzip -l /tmp/ons-loader-full.zip | grep -c 'ONS直跑\.sh')
           echo "直跑脚本份数=$k（应为 2）"
           test "$k" -ge 2 || { echo "FAIL: 包根缺 ONS直跑.sh"; exit 1; }
-          # 入口脚本进包必须是 755，否则 Ports 菜单点不动（Windows 提交的常是 644）
-          unzip -Z /tmp/ons-loader-full.zip \
-            | grep -E '(ONS模拟器|ONS自检|ONS直跑|ons-ui|onsyuri)$' > /tmp/modes.txt || true
-          cat /tmp/modes.txt
-          N=$(wc -l < /tmp/modes.txt)
-          echo "带执行位的条目=$N（应为 8：3 个入口 ×2 份 + ons-ui + onsyuri）"
-          test "$N" -ge 8 || { echo "FAIL: 条目没列全，上面的 glob 没匹配上"; exit 1; }
-          if grep -vE '^-rwx' /tmp/modes.txt | grep -q .; then
-            echo "FAIL: 上面这些没有可执行位，设备上点不动"; exit 1
-          fi
+          # 入口脚本进包必须是 755，否则 Ports 菜单点不动（Windows 提交的常是 644）。
+          # ★ 不解析 zip 里的中文条目：`zip` CLI 不给中文名打 UTF-8 标志，
+          #   `unzip -Z` 打出来是乱码，上一版就是拿乱码去 grep，结果只匹配到
+          #   两个 ASCII 名字，把一条本来正确的包判成红。
+          #   改成直接查暂存区文件的 mode —— zip 存的就是这个 mode。
+          for f in "/tmp/stage/ons/ONS模拟器.sh" "/tmp/stage/ons/ONS自检.sh" \
+                   "/tmp/stage/ons/ONS直跑.sh" \
+                   "/tmp/stage/ons/ons-ui" "/tmp/stage/ons/onsyuri" \
+                   "ports/ONS模拟器.sh" "ports/ONS自检.sh" "ports/ONS直跑.sh"; do
+            test -x "$f" || { echo "FAIL: $f 没有执行位（解到卡上点不动）"; exit 1; }
+          done
+          echo "OK: 8 个入口都是可执行位"
+          for f in ons/ons-ui ons/onsyuri; do
+            MODE=$(unzip -Z /tmp/ons-loader-full.zip "$f" | awk 'NR==1{print $1}')
+            echo "$f mode=$MODE"
+            case "$MODE" in *x*) : ;; *) echo "FAIL: $f 在包里没有执行位"; exit 1 ;; esac
+          done
           unzip -l /tmp/ons-loader-full.zip
           ls -lh /tmp/ons-loader-full.zip
 
