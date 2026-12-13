@@ -33,6 +33,18 @@ jobs:
             libdrm-dev libfontconfig1-dev libfreetype6-dev libpng-dev \
             libjpeg-dev libbz2-dev liblua5.4-dev lua5.4 fonts-dejavu-core
 
+      - name: 补 lua 的库名（上游硬编码 -llua，Ubuntu 只给 liblua5.4）
+        run: |
+          cd /usr/lib/x86_64-linux-gnu
+          for f in liblua5.*.so liblua5.*.a; do
+            if [ -e "$f" ]; then
+              sudo ln -sf "$f" liblua.so
+              echo "liblua.so -> $f"
+              break
+            fi
+          done
+          ls -l liblua* || { echo "FAIL: 没找到 lua 库"; exit 1; }
+
       - name: 打补丁
         run: python3 apply_patches.py upstream
 
