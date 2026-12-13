@@ -75,10 +75,34 @@ SDL_RENDER_DRIVER=software
 SDL_FRAMEBUFFER_ACCELERATION=0
 export SDL_VIDEODRIVER SDL_RENDER_DRIVER SDL_FRAMEBUFFER_ACCELERATION
 
-log "exec: $ENGINE --enc:$ENC --root \"$GAME\""
-log "（引擎退出后回车才能回 Ports，别按电源键）"
-"$ENGINE" --enc:"$ENC" --root "$GAME" >> "$CARDLOG" 2>&1
-rc=$?
+log "（引擎退出后脚本会停 2 秒再回 Ports）"
+
+# 参数组合按上游实际接受的写法排：onsyuri 不认裸目录，必须 --root。
+# 写错时它会打印 Usage 然后 **退出码 0** —— 以前"秒退"就是这么来的，
+# 所以判据是日志里有没有 Usage:，不是退出码。
+run_engine() {
+    before=$(wc -c < "$CARDLOG" 2>/dev/null || echo 0)
+    log "exec: $ENGINE $*"
+    "$ENGINE" "$@" >> "$CARDLOG" 2>&1
+    rc=$?
+    tail -c "+$((before + 1))" "$CARDLOG" 2>/dev/null | grep -q 'Usage:' && return 99
+    return $rc
+}
+
+rc=99
+run_engine --enc:"$ENC" --root "$GAME" && rc=0 || rc=$?
+if [ "$rc" = 99 ]; then
+    log "  这组参数被拒（打印了 Usage），换下一组"
+    run_engine --root "$GAME" --enc:"$ENC" && rc=0 || rc=$?
+fi
+if [ "$rc" = 99 ]; then
+    log "  还不行，只传 --root"
+    run_engine --root "$GAME" && rc=0 || rc=$?
+fi
+if [ "$rc" = 99 ]; then
+    log "FATAL: 三组参数都没被接受，看上面引擎原话"
+    rc=1
+fi
 log "engine exit rc=$rc"
 # 留一屏给别人看（没用 TTY 也最多停 2 秒）
 sleep 2
