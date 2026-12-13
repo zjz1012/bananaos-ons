@@ -15,6 +15,7 @@
 #include <ctime>
 #include <string>
 #include <vector>
+#include <utility>
 #include <fstream>
 #include <algorithm>
 #include <unistd.h>
@@ -78,6 +79,15 @@ static constexpr int kListH = kRows * kRowH;   // 248
 static constexpr int kStatusY = 366;
 static constexpr int kBtnY = 388;
 static constexpr int kBtnH = 40;
+
+/* 长按判据：>= 这个时长算"返回"，小于算"确认"。
+ * 不认 A/B 键码 —— 这台机器是 Nintendo 布局，物理 A 发 BTN_EAST，
+ * 写死键码就会变成"按 A 直接退出"。改成按时长区分，任何映射都能用。 */
+static constexpr long long kLongPressMs = 800;
+
+/* 二进制自己报版本。更新外挂时"文件存在"不等于"文件是新的"，
+ * 屏幕和日志里能读到版本号，才不用在 PC 上猜时间戳。 */
+static constexpr const char *kUiVersion = "ons-ui 2026-12-13.5";
 
 /* 字号只允许 12 的倍数：Fusion Pixel 是 12px 设计的像素字体，
  * 12/24/36 是整数倍放大，锐利；14/15/17/18 这类会糊。 */
@@ -405,17 +415,40 @@ static void renderList(Canvas &cv, Font &f, const Config &c, const std::vector<G
     cv.fillRoundRect(44, kListY, 552, kListH, 12, color::panelDeep);
     cv.strokeRoundRect(44, kListY, 552, kListH, 12, 2, color::borderSoft);
 
+    /* 列表项 = 游戏 + 末尾一个「设置」项。
+     * 不再用固定键进设置：这台机器 A/B 是反的，任何写死键码的入口都会翻车。 */
+    const int total = int(games.size()) + 1;
+    const bool onSetting = (sel >= games.size());
+
+    auto drawSettingRow = [&](int y, bool on) {
+        const int itemH = kRowH - 4;
+        if (on) {
+            cv.fillRoundRect(54, y, 532, itemH, 8, 0x2C3350);
+            cv.strokeRoundRect(54, y, 532, itemH, 8, 2, color::blue);
+            cv.fillRoundRect(54, y + 8, 4, itemH - 16, 2, color::blue);
+        }
+        /* 图标用三条横杠画，不依赖字体里有没有齿轮字形 */
+        cv.fillRoundRect(68, y + 13, 30, 30, 7, on ? color::blue : color::panel, on ? 255 : 200);
+        for (int i = 0; i < 3; ++i)
+            cv.fillRoundRect(76, y + 20 + i * 7, 14, 3, 1,
+                             on ? color::ink : color::textMute, on ? 255 : 200);
+        f.draw(cv, "设置", 112, y + 4, fs::big, on ? color::textHi : color::text);
+        f.draw(cv, "文本编码 · 画面比例 · 游戏目录", 112, y + 32, fs::small, color::textMute);
+    };
+
     if (games.empty()) {
-        f.draw(cv, "没找到游戏", 320, kListY + 70, fs::huge, color::textDim, 1);
-        f.draw(cv, "把 ONS 游戏目录放到这里：", 320, kListY + 126, fs::small, color::textDim, 1);
-        f.draw(cv, c.root, 320, kListY + 146, fs::big, color::cyan, 1);
+        f.draw(cv, "没找到游戏", 320, kListY + 56, fs::huge, color::textDim, 1);
+        f.draw(cv, "把 ONS 游戏目录放到这里：", 320, kListY + 106, fs::small, color::textDim, 1);
+        f.draw(cv, c.root, 320, kListY + 126, fs::big, color::cyan, 1);
         f.draw(cv, "一个游戏一个文件夹，里面要有 0.txt / nscript.dat / arc.nsa",
-               320, kListY + 184, fs::small, color::textMute, 1);
+               320, kListY + 164, fs::small, color::textMute, 1);
+        drawSettingRow(kListY + kListH - kRowH, sel == 0);
     } else {
         for (int row = 0; row < kRows; ++row) {
             int idx = scroll + row;
-            if (idx >= int(games.size())) break;
+            if (idx >= total) break;
             int y = kListY + 4 + row * kRowH;
+            if (idx == int(games.size())) { drawSettingRow(y, idx == int(sel)); continue; }
             bool on = (size_t(idx) == sel);
             const Game &g = games[size_t(idx)];
             const int itemH = kRowH - 4;   // 58
@@ -450,12 +483,12 @@ static void renderList(Canvas &cv, Font &f, const Config &c, const std::vector<G
         }
 
         /* 滚动条 */
-        if (int(games.size()) > kRows) {
+        if (total > kRows) {
             int trackX = 588, trackY = kListY + 8, trackH = kListH - 16;
             cv.fillRoundRect(trackX, trackY, 3, trackH, 2, color::borderSoft);
-            int thumbH = std::max(24, trackH * kRows / int(games.size()));
+            int thumbH = std::max(24, trackH * kRows / total);
             int thumbY = trackY + (trackH - thumbH) * scroll /
-                         std::max(1, int(games.size()) - kRows);
+                         std::max(1, total - kRows);
             cv.fillRoundRect(trackX, thumbY, 3, thumbH, 2, color::gold);
         }
     }
@@ -478,22 +511,21 @@ static void renderList(Canvas &cv, Font &f, const Config &c, const std::vector<G
     char cnt[64];
     std::snprintf(cnt, sizeof cnt, "%d 个游戏", int(games.size()));
     f.draw(cv, cnt, 180, kStatusY, fs::small, color::textMute);
-    f.draw(cv, "B 退出", 580, kStatusY, fs::small, color::textMute, 2);
+    f.draw(cv, kUiVersion, 580, kStatusY, fs::small, color::textMute, 2);
 
-    /* 三个按钮，各占一段，别挤在一起 */
+    /* 两个按钮，说的是"按多久"，不是"按哪个键" —— 物理键位映射各机型都不一样 */
     bool canPlay = !games.empty() && sys.compatible;
-    cv.fillRoundRect(44, kBtnY, 172, kBtnH, 8, canPlay ? color::gold : color::panel);
-    if (!canPlay) cv.strokeRoundRect(44, kBtnY, 172, kBtnH, 8, 2, color::borderSoft);
-    f.draw(cv, !sys.compatible ? "[A] 已锁定" : "[A] 启动", 130, kBtnY + 9, fs::big,
+    const char *act = !sys.compatible ? "系统未适配"
+                    : onSetting ? "进 设置"
+                    : games.empty() ? "先放游戏" : "启动游戏";
+    cv.fillRoundRect(44, kBtnY, 240, kBtnH, 8, canPlay ? color::gold : color::panel);
+    if (!canPlay) cv.strokeRoundRect(44, kBtnY, 240, kBtnH, 8, 2, color::borderSoft);
+    f.draw(cv, std::string("短按 → ") + act, 164, kBtnY + 9, fs::big,
            canPlay ? color::ink : color::textMute, 1);
 
-    cv.fillRoundRect(224, kBtnY, 172, kBtnH, 8, color::panel);
-    cv.strokeRoundRect(224, kBtnY, 172, kBtnH, 8, 2, color::blue);
-    f.draw(cv, "[X] 设置", 310, kBtnY + 9, fs::big, color::textHi, 1);
-
-    cv.fillRoundRect(404, kBtnY, 192, kBtnH, 8, color::panel);
-    cv.strokeRoundRect(404, kBtnY, 192, kBtnH, 8, 2, color::borderSoft);
-    f.draw(cv, "[B] 退出", 500, kBtnY + 9, fs::big, color::textDim, 1);
+    cv.fillRoundRect(292, kBtnY, 304, kBtnH, 8, color::panel);
+    cv.strokeRoundRect(292, kBtnY, 304, kBtnH, 8, 2, color::borderSoft);
+    f.draw(cv, "长按任意键 → 退出", 444, kBtnY + 9, fs::big, color::textDim, 1);
 }
 
 /* 设置页 */
@@ -530,11 +562,12 @@ static void renderSettings(Canvas &cv, Font &f, const Config &c, int sel) {
         }
     }
 
-    f.draw(cv, "方向键选择  ·  左右改值  ·  A 保存返回", 320, kStatusY, fs::small,
+    f.draw(cv, "方向键选择 · 左右改值 · 短按保存返回 · 长按放弃", 320, kStatusY, fs::small,
            color::textMute, 1);
 
     cv.fillRoundRect(44, kBtnY, 552, kBtnH, 8, color::blue);
-    f.draw(cv, "[A] 保存并返回      [B] 放弃", 320, kBtnY + 9, fs::big, color::ink, 1);
+    f.draw(cv, "短按 保存并返回          长按 放弃改动", 320, kBtnY + 9, fs::big,
+           color::ink, 1);
 }
 
 /* 启动转场 */
@@ -580,8 +613,8 @@ int main(int argc, char **argv) {
     ::mkdir("/data/ons", 0755);
     if (!std::freopen("/data/ons/ui.log", "a", stderr))
         std::fprintf(stderr, "warn: can not open /data/ons/ui.log\n");
-    std::fprintf(stderr, "\n=== ons-ui start %lld ===\n",
-                 static_cast<long long>(std::time(nullptr)));
+    std::fprintf(stderr, "\n=== ons-ui start %lld (%s) ===\n",
+                 static_cast<long long>(std::time(nullptr)), kUiVersion);
 #endif
 
     Font font;
@@ -651,114 +684,202 @@ int main(int argc, char **argv) {
     if (drmFd < 0) drmFd = open("/dev/dri/card1", O_RDWR | O_CLOEXEC);
     if (drmFd < 0) { fprintf(stderr, "no drm device\n"); return 1; }
     int masterRc = drmSetMaster(drmFd);
-    fprintf(stderr, "drm fd=%d setMaster=%d\n", drmFd, masterRc);
+    fprintf(stderr, "drm fd=%d setMaster=%d%s%s\n", drmFd, masterRc,
+            masterRc ? " " : "", masterRc ? strerror(errno) : "");
+
+    /* 接管**所有** connected 的 connector：这台机器是上下双屏（DSI 74/76，
+     * 各 1024x768），只认第一个时画面可能画在用户看不见的那块屏上。 */
+    struct Screen {
+        drmModeConnector *conn = nullptr;
+        drmModeCrtc *saved = nullptr;
+        uint32_t crtcId = 0, fbId = 0;
+        drm_mode_create_dumb dumb{};
+        uint8_t *map = nullptr;
+        drmModeModeInfo mode{};
+        bool setOk = false, warned = false;
+    };
+    std::vector<Screen> screens;
+
+    auto releaseScreen = [&](Screen &s) {
+        if (s.map) { munmap(s.map, s.dumb.size); s.map = nullptr; }
+        if (s.fbId) { drmModeRmFB(drmFd, s.fbId); s.fbId = 0; }
+        if (s.dumb.handle) {
+            drm_mode_destroy_dumb d{};
+            d.handle = s.dumb.handle;
+            drmIoctl(drmFd, DRM_IOCTL_MODE_DESTROY_DUMB, &d);
+            s.dumb.handle = 0;
+        }
+        if (s.saved) { drmModeFreeCrtc(s.saved); s.saved = nullptr; }
+        if (s.conn) { drmModeFreeConnector(s.conn); s.conn = nullptr; }
+    };
 
     drmModeRes *res = drmModeGetResources(drmFd);
-    fprintf(stderr, "connectors=%d\n", res ? res->count_connectors : -1);
-    drmModeConnector *conn = nullptr;
-    for (int i = 0; res && i < res->count_connectors; ++i) {
-        drmModeConnector *c = drmModeGetConnector(drmFd, res->connectors[i]);
-        if (c) {
-            fprintf(stderr, "  conn id=%u type=%d %s modes=%d  first=%dx%d\n",
-                    c->connector_id, c->connector_type,
-                    c->connection == DRM_MODE_CONNECTED ? "CONNECTED" : "disconnected",
-                    c->count_modes,
-                    c->count_modes ? c->modes[0].hdisplay : 0,
-                    c->count_modes ? c->modes[0].vdisplay : 0);
-        }
-        if (c && c->connection == DRM_MODE_CONNECTED && c->count_modes > 0 && !conn) conn = c;
-        else if (c) drmModeFreeConnector(c);
+    if (!res) {
+        fprintf(stderr, "FATAL: drmModeGetResources: %s\n", strerror(errno));
+        return 1;
     }
-    if (!conn) { fprintf(stderr, "no connector\n"); return 1; }
+    fprintf(stderr, "connectors=%d crtcs=%d\n", res->count_connectors, res->count_crtcs);
 
-    drmModeEncoder *enc = conn->encoder_id ? drmModeGetEncoder(drmFd, conn->encoder_id) : nullptr;
-    uint32_t crtcId = enc ? enc->crtc_id : (res->count_crtcs > 0 ? res->crtcs[0] : 0);
-    drmModeModeInfo mode = conn->modes[0];
-    drmModeCrtc *saved = drmModeGetCrtc(drmFd, crtcId);
-    fprintf(stderr, "crtc=%u mode=%dx%d clock=%d saved=%p\n",
-            crtcId, mode.hdisplay, mode.vdisplay, mode.clock, (void *)saved);
+    for (int i = 0; i < res->count_connectors; ++i) {
+        drmModeConnector *c = drmModeGetConnector(drmFd, res->connectors[i]);
+        if (!c) continue;
+        fprintf(stderr, "  conn id=%u type=%d %s modes=%d  first=%dx%d\n",
+                c->connector_id, c->connector_type,
+                c->connection == DRM_MODE_CONNECTED ? "CONNECTED" : "disconnected",
+                c->count_modes,
+                c->count_modes ? c->modes[0].hdisplay : 0,
+                c->count_modes ? c->modes[0].vdisplay : 0);
+        if (c->connection != DRM_MODE_CONNECTED || c->count_modes == 0) {
+            drmModeFreeConnector(c);
+            continue;
+        }
 
-    /* 每个失败点都要留下 errno —— 静默 return 等于把现场丢掉 */
-    drm_mode_create_dumb creq{};
-    creq.width = mode.hdisplay;
-    creq.height = mode.vdisplay;
-    creq.bpp = 32;
-    if (drmIoctl(drmFd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0) {
-        fprintf(stderr, "FATAL: CREATE_DUMB(%dx%d) failed: %s\n",
-                creq.width, creq.height, strerror(errno));
+        /* crtc 优先用 connector 自己 encoder 绑的那个，没有就挑一个空着的 */
+        uint32_t crtcId = 0;
+        drmModeEncoder *enc = c->encoder_id ? drmModeGetEncoder(drmFd, c->encoder_id) : nullptr;
+        if (enc) { crtcId = enc->crtc_id; drmModeFreeEncoder(enc); }
+        if (!crtcId) {
+            for (int k = 0; k < res->count_crtcs; ++k) {
+                bool used = false;
+                for (auto &s : screens) if (s.crtcId == res->crtcs[k]) used = true;
+                if (!used) { crtcId = res->crtcs[k]; break; }
+            }
+        }
+        if (!crtcId) {
+            fprintf(stderr, "    跳过：没有可用 crtc\n");
+            drmModeFreeConnector(c);
+            continue;
+        }
+
+        Screen s;
+        s.conn = c;
+        s.crtcId = crtcId;
+        s.mode = c->modes[0];
+        s.saved = drmModeGetCrtc(drmFd, crtcId);
+
+        /* 每个失败点都要留下 errno —— 静默 return 等于把现场丢掉 */
+        s.dumb.width = s.mode.hdisplay;
+        s.dumb.height = s.mode.vdisplay;
+        s.dumb.bpp = 32;
+        if (drmIoctl(drmFd, DRM_IOCTL_MODE_CREATE_DUMB, &s.dumb) < 0) {
+            fprintf(stderr, "    FATAL: CREATE_DUMB(%ux%u): %s\n",
+                    s.dumb.width, s.dumb.height, strerror(errno));
+            releaseScreen(s);
+            continue;
+        }
+        if (drmModeAddFB(drmFd, s.dumb.width, s.dumb.height, 24, 32,
+                         s.dumb.pitch, s.dumb.handle, &s.fbId)) {
+            fprintf(stderr, "    FATAL: AddFB: %s\n", strerror(errno));
+            releaseScreen(s);
+            continue;
+        }
+        drm_mode_map_dumb mreq{};
+        mreq.handle = s.dumb.handle;
+        if (drmIoctl(drmFd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0) {
+            fprintf(stderr, "    FATAL: MAP_DUMB: %s\n", strerror(errno));
+            releaseScreen(s);
+            continue;
+        }
+        /* mmap 不检查就是向 (void*)-1 写像素，直接段错误。必须挡。 */
+        void *m = mmap(nullptr, s.dumb.size, PROT_READ | PROT_WRITE,
+                       MAP_SHARED, drmFd, mreq.offset);
+        if (m == MAP_FAILED) {
+            fprintf(stderr, "    FATAL: mmap(%u): %s\n", s.dumb.size, strerror(errno));
+            releaseScreen(s);
+            continue;
+        }
+        s.map = static_cast<uint8_t *>(m);
+        fprintf(stderr, "  接管 crtc %u %ux%u pitch=%u saved=%s\n",
+                s.crtcId, s.dumb.width, s.dumb.height, s.dumb.pitch,
+                s.saved ? "yes" : "no");
+        screens.push_back(s);
+    }
+    drmModeFreeResources(res);
+
+    if (screens.empty()) {
+        fprintf(stderr, "FATAL: 没有一个能用的屏幕（connector / crtc / dumb 全失败）\n");
         return 3;
     }
-    fprintf(stderr, "dumb ok %ux%u pitch=%u size=%u handle=%u\n",
-            creq.width, creq.height, creq.pitch, creq.size, creq.handle);
-
-    uint32_t fbId = 0;
-    if (drmModeAddFB(drmFd, creq.width, creq.height, 24, 32, creq.pitch, creq.handle, &fbId)) {
-        fprintf(stderr, "FATAL: AddFB failed: %s\n", strerror(errno));
-        return 4;
-    }
-    drm_mode_map_dumb mreq{};
-    mreq.handle = creq.handle;
-    if (drmIoctl(drmFd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0) {
-        fprintf(stderr, "FATAL: MAP_DUMB failed: %s\n", strerror(errno));
-        return 5;
-    }
-    /* mmap 不检查就是向 (void*)-1 写像素，直接段错误。必须挡。 */
-    uint8_t *fbMap = (uint8_t *)mmap(nullptr, creq.size, PROT_READ | PROT_WRITE,
-                                     MAP_SHARED, drmFd, mreq.offset);
-    if (fbMap == MAP_FAILED) {
-        fprintf(stderr, "FATAL: mmap(%u, off=%u) failed: %s\n",
-                creq.size, mreq.offset, strerror(errno));
-        return 6;
-    }
-    fprintf(stderr, "fb mapped ok\n");
 
     Canvas cv;
-    bool crtcFailed = false;
     auto blit = [&]() {
-        for (int y = 0; y < int(creq.height); ++y) {
-            int sy = y * cv.h / int(creq.height);
-            uint32_t *row = (uint32_t *)(fbMap + size_t(y) * creq.pitch);
-            for (int x = 0; x < int(creq.width); ++x)
-                row[x] = cv.px[size_t(sy) * cv.w + (x * cv.w / int(creq.width))];
-        }
-        int rc = drmModeSetCrtc(drmFd, crtcId, fbId, 0, 0, &conn->connector_id, 1, &mode);
-        /* SetCrtc 一直失败的话屏幕永远是黑的，看起来就像闪退 —— 报一次别刷屏 */
-        if (rc != 0 && !crtcFailed) {
-            crtcFailed = true;
-            fprintf(stderr, "WARN: SetCrtc failed: %s (画面不会更新)\n", strerror(errno));
+        for (auto &s : screens) {
+            for (int y = 0; y < int(s.dumb.height); ++y) {
+                int sy = y * cv.h / int(s.dumb.height);
+                uint32_t *row = (uint32_t *)(s.map + size_t(y) * s.dumb.pitch);
+                for (int x = 0; x < int(s.dumb.width); ++x)
+                    row[x] = cv.px[size_t(sy) * cv.w + (x * cv.w / int(s.dumb.width))];
+            }
+            int rc = drmModeSetCrtc(drmFd, s.crtcId, s.fbId, 0, 0,
+                                    &s.conn->connector_id, 1, &s.mode);
+            if (rc == 0) {
+                s.setOk = true;
+            } else if (!s.warned) {
+                /* SetCrtc 一直失败时屏幕永远不更新，看起来就像闪退 —— 报一次别刷屏 */
+                s.warned = true;
+                fprintf(stderr, "WARN: SetCrtc(crtc %u conn %u) failed: %s\n",
+                        s.crtcId, s.conn->connector_id, strerror(errno));
+            }
         }
     };
 
     auto restore = [&]() {
-        if (saved) {
-            drmModeSetCrtc(drmFd, saved->crtc_id, saved->buffer_id, saved->x, saved->y,
-                           &conn->connector_id, 1, &saved->mode);
+        for (auto &s : screens) {
+            if (s.saved) {
+                drmModeSetCrtc(drmFd, s.saved->crtc_id, s.saved->buffer_id, s.saved->x, s.saved->y,
+                               &s.conn->connector_id, 1, &s.saved->mode);
+            }
+            releaseScreen(s);
         }
-        munmap(fbMap, creq.size);
-        drmModeRmFB(drmFd, fbId);
-        drm_mode_destroy_dumb dreq{creq.handle};
-        drmIoctl(drmFd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+        screens.clear();
     };
 
-    /* ---- 输入 ---- */
-    std::vector<int> inFds;
+    /* ---- 输入：不认 A/B 键码，只认"按了多久" ----
+     * 这台机器物理 A 发出 BTN_EAST（Nintendo 布局），老代码把 BTN_EAST 当返回，
+     * 于是"按 A 启动"变成"按 A 立刻退出、退出码 0" —— 跟 net-boost 同一个坑。
+     * 现在：短按(<800ms) = 确认，长按(>=800ms) = 返回；音量/电源/肩键不参与。 */
+    auto isNavKey = [](int k) {
+        return k == KEY_UP || k == KEY_DOWN || k == KEY_LEFT || k == KEY_RIGHT ||
+               k == BTN_DPAD_UP || k == BTN_DPAD_DOWN || k == BTN_DPAD_LEFT || k == BTN_DPAD_RIGHT;
+    };
+    auto isSystemKey = [](int k) {
+        switch (k) {
+        case KEY_POWER: case KEY_VOLUMEUP: case KEY_VOLUMEDOWN: case KEY_MUTE:
+        case KEY_HOME: case KEY_BACK: case KEY_MENU: case KEY_SLEEP: case KEY_WAKEUP:
+        case BTN_TL: case BTN_TR: case BTN_TL2: case BTN_TR2:
+        case BTN_SELECT: case BTN_START: case BTN_MODE:
+        case BTN_THUMBL: case BTN_THUMBR:
+            return true;
+        default:
+            return false;
+        }
+    };
+
+    struct EvDev { int fd; std::string path; };
+    std::vector<EvDev> inFds;
     DIR *d = opendir("/dev/input");
     if (d) {
         while (auto *e = readdir(d)) {
             if (strncmp(e->d_name, "event", 5) != 0) continue;
-            int fd = open((std::string("/dev/input/") + e->d_name).c_str(), O_RDONLY | O_NONBLOCK);
+            std::string path = std::string("/dev/input/") + e->d_name;
+            int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
             if (fd < 0) continue;
             unsigned long bits[8] = {};
             if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof bits), bits) < 0) { close(fd); continue; }
             auto has = [&](int code) {
                 return (bits[code / (8 * sizeof(long))] >> (code % (8 * sizeof(long)))) & 1;
             };
-            /* 只要带手柄/确认键的设备，别把触摸和电源键也算进来 */
-            if (has(BTN_SOUTH) || has(BTN_EAST) || has(KEY_ENTER)) inFds.push_back(fd);
-            else close(fd);
+            /* 只要带手柄键的设备，别把单纯触摸/电源键的设备也收进来 */
+            if (!(has(BTN_SOUTH) || has(BTN_EAST) || has(BTN_NORTH) || has(BTN_WEST) ||
+                  has(KEY_ENTER))) { close(fd); continue; }
+            char nm[64] = "";
+            ioctl(fd, EVIOCGNAME(sizeof nm), nm);
+            fprintf(stderr, "  input %s \"%s\"\n", path.c_str(), nm);
+            inFds.push_back(EvDev{fd, path});
         }
         closedir(d);
     }
+    fprintf(stderr, "输入设备 %d 个\n", int(inFds.size()));
 
     std::vector<Game> games = scanGames(cfg);
     size_t sel = 0;
@@ -769,6 +890,80 @@ int main(int argc, char **argv) {
     bool quit = false;
     bool launch = false;
 
+    auto nowMs = [] {
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    };
+    std::vector<std::pair<int, long long>> downAt;   // 按下还没松开的键
+
+    auto totalItems = [&] { return int(games.size()) + 1; };   // 末尾那个"设置"
+    auto clampSel = [&] { if (sel >= size_t(totalItems())) sel = size_t(totalItems() - 1); };
+
+    auto cycleSetting = [&](bool fwd) {
+        if (settingSel == 0) {
+            const char *opts[] = {"gbk", "sjis", "utf8"};
+            int i = 0;
+            for (int j = 0; j < 3; ++j) if (cfg.enc == opts[j]) i = j;
+            cfg.enc = opts[(i + (fwd ? 1 : 2)) % 3];
+        } else if (settingSel == 1) {
+            cfg.stretch = !cfg.stretch;
+        } else if (settingSel == 2) {
+            cfg.bottomHud = !cfg.bottomHud;
+        } else {
+            const char *roots[] = {"/roms/ons", "/data/ons", "/roms"};
+            int i = 0;
+            for (int j = 0; j < 3; ++j) if (cfg.root == roots[j]) i = j;
+            cfg.root = roots[(i + (fwd ? 1 : 2)) % 3];
+            games = scanGames(cfg);
+            scroll = 0;
+            clampSel();
+            fprintf(stderr, "切换游戏目录：%s → %d 个游戏\n", cfg.root.c_str(), int(games.size()));
+        }
+        dirty = true;
+    };
+
+    auto handleNav = [&](int k) {
+        const bool up = (k == KEY_UP || k == BTN_DPAD_UP);
+        const bool down = (k == KEY_DOWN || k == BTN_DPAD_DOWN);
+        const bool left = (k == KEY_LEFT || k == BTN_DPAD_LEFT);
+        const bool right = (k == KEY_RIGHT || k == BTN_DPAD_RIGHT);
+        if (page == 0) {
+            if (up || left) {
+                if (sel > 0) { --sel; if (int(sel) < scroll) scroll = int(sel); dirty = true; }
+            }
+            if (down || right) {
+                if (int(sel) + 1 < totalItems()) {
+                    ++sel;
+                    if (int(sel) >= scroll + kRows) scroll = int(sel) - kRows + 1;
+                    dirty = true;
+                }
+            }
+            return;
+        }
+        if (up) { settingSel = (settingSel + 3) % 4; dirty = true; }
+        if (down) { settingSel = (settingSel + 1) % 4; dirty = true; }
+        if (left) cycleSetting(false);
+        if (right) cycleSetting(true);
+    };
+
+    int lastKey = -1;
+    long long lastHeld = 0;
+
+    auto handleConfirm = [&] {
+        if (page == 1) { saveConfig(cfg); page = 0; dirty = true; return; }
+        if (sel >= games.size()) { page = 1; dirty = true; return; }   // 末项 = 设置
+        if (!games.empty() && sys.compatible) launch = true;
+    };
+    auto handleBack = [&] {
+        if (page == 1) { page = 0; dirty = true; }    // 返回不保存
+        else quit = true;
+    };
+
+    fprintf(stderr, "%s\n", kUiVersion);
+    fprintf(stderr, "--- 进入主循环：games=%d 屏数=%d ---\n",
+            int(games.size()), int(screens.size()));
+
     while (!quit) {
         if (dirty) {
             if (page == 0) renderList(cv, font, cfg, games, sel, scroll, sys);
@@ -778,69 +973,47 @@ int main(int argc, char **argv) {
         }
 
         std::vector<pollfd> pfds;
-        for (int fd : inFds) pfds.push_back({fd, POLLIN, 0});
-        if (pfds.empty() || poll(pfds.data(), pfds.size(), 1000) <= 0) continue;
+        for (auto &e : inFds) pfds.push_back({e.fd, POLLIN, 0});
+        if (pfds.empty()) { usleep(100000); continue; }   // 一个输入设备都没有：别忙转
+        if (poll(pfds.data(), pfds.size(), 1000) <= 0) continue;
 
         for (auto &p : pfds) {
             if (!(p.revents & POLLIN)) continue;
             input_event ev;
-            while (read(p.fd, &ev, sizeof(ev)) == ssize_t(sizeof(ev))) {
-                if (ev.type != EV_KEY || ev.value != 1) continue;
-                int k = ev.code;
+            while (read(p.fd, &ev, sizeof ev) == ssize_t(sizeof ev)) {
+                if (ev.type != EV_KEY) continue;
+                const int k = ev.code;
 
-                if (page == 0) {
-                    if (k == BTN_EAST || k == KEY_ESC) { quit = true; }
-                    else if (k == BTN_NORTH || k == KEY_F1 || k == KEY_TAB) { page = 1; dirty = true; }
-                    else if (k == BTN_SOUTH || k == KEY_ENTER) {
-                        if (!games.empty() && sys.compatible) launch = true;
-                    } else if (k == KEY_UP || k == BTN_DPAD_UP || k == KEY_LEFT || k == BTN_DPAD_LEFT) {
-                        if (sel > 0) { --sel; if (int(sel) < scroll) scroll = int(sel); dirty = true; }
-                    } else if (k == KEY_DOWN || k == BTN_DPAD_DOWN || k == KEY_RIGHT || k == BTN_DPAD_RIGHT) {
-                        if (sel + 1 < games.size()) {
-                            ++sel;
-                            if (int(sel) >= scroll + kRows) scroll = int(sel) - kRows + 1;
-                            dirty = true;
-                        }
-                    }
-                } else {
-                    if (k == BTN_EAST || k == KEY_ESC) { page = 0; dirty = true; }
-                    else if (k == BTN_SOUTH || k == KEY_ENTER) { saveConfig(cfg); page = 0; dirty = true; }
-                    else if (k == KEY_UP || k == BTN_DPAD_UP) {
-                        settingSel = (settingSel + 3) % 4; dirty = true;
-                    } else if (k == KEY_DOWN || k == BTN_DPAD_DOWN) {
-                        settingSel = (settingSel + 1) % 4; dirty = true;
-                    } else if (k == KEY_LEFT || k == BTN_DPAD_LEFT ||
-                               k == KEY_RIGHT || k == BTN_DPAD_RIGHT) {
-                        bool fwd = (k == KEY_RIGHT || k == BTN_DPAD_RIGHT);
-                        if (settingSel == 0) {
-                            const char *opts[] = {"gbk", "sjis", "utf8"};
-                            int i = 0;
-                            for (int j = 0; j < 3; ++j) if (cfg.enc == opts[j]) i = j;
-                            i = (i + (fwd ? 1 : 2)) % 3;
-                            cfg.enc = opts[i];
-                        } else if (settingSel == 1) {
-                            cfg.stretch = !cfg.stretch;
-                        } else if (settingSel == 2) {
-                            cfg.bottomHud = !cfg.bottomHud;
-                        } else {
-                            const char *roots[] = {"/roms/ons", "/data/ons", "/roms"};
-                            int i = 0;
-                            for (int j = 0; j < 3; ++j) if (cfg.root == roots[j]) i = j;
-                            i = (i + (fwd ? 1 : 2)) % 3;
-                            cfg.root = roots[i];
-                            games = scanGames(cfg);
-                            if (sel >= games.size()) sel = games.empty() ? 0 : games.size() - 1;
-                            scroll = 0;
-                        }
-                        dirty = true;
+                if (ev.value == 1) {                       // 按下
+                    if (isNavKey(k)) { handleNav(k); continue; }
+                    if (isSystemKey(k)) continue;
+                    downAt.push_back({k, nowMs()});
+                    continue;
+                }
+                if (ev.value != 0) continue;               // 2 = 系统自动重复，忽略
+
+                long long t0 = -1;
+                for (size_t j = 0; j < downAt.size(); ++j) {
+                    if (downAt[j].first == k) {
+                        t0 = downAt[j].second;
+                        downAt.erase(downAt.begin() + j);
+                        break;
                     }
                 }
+                if (t0 < 0) continue;                      // 方向键/系统键没登记过
+
+                lastKey = k;
+                lastHeld = nowMs() - t0;
+                if (lastHeld >= kLongPressMs) handleBack();
+                else handleConfirm();
             }
         }
 
-        if (launch && !games.empty()) {
+        if (launch && !games.empty() && sel < games.size()) {
             launch = false;
             const Game &g = games[sel];
+            fprintf(stderr, "启动：%s（编码 %s）\n", g.name.c_str(),
+                    (g.hasEnc ? g.enc : cfg.enc).c_str());
 
             Canvas lv;
             renderLaunching(lv, font, g, cfg);
@@ -852,7 +1025,7 @@ int main(int argc, char **argv) {
             drmDropMaster(drmFd);
             close(drmFd);
 
-            std::string encArg = "--enc:" + cfg.enc;
+            std::string encArg = "--enc:" + (g.hasEnc ? g.enc : cfg.enc);
             std::string cmd = "BANANA_STRETCH=" + std::string(cfg.stretch ? "1" : "0") +
                               " BANANA_BOTTOM_HUD=" + std::string(cfg.bottomHud ? "1" : "0") +
                               " /data/ons/onsyuri " + encArg +
@@ -867,6 +1040,9 @@ int main(int argc, char **argv) {
         }
     }
 
+    fprintf(stderr, "退出：key=%d 按住 %lldms page=%d\n", lastKey, lastHeld, page);
+    restore();
+    drmDropMaster(drmFd);
     close(drmFd);
 #endif
     return 0;
