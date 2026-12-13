@@ -103,6 +103,7 @@ jobs:
         run: |
           cmake -B upstream/build -S upstream -G "Unix Makefiles" \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXE_LINKER_FLAGS="-rdynamic" \
             -DBANANA_DRM=ON
 
       - name: 编译
@@ -117,13 +118,30 @@ jobs:
           timeout 20 env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
             ../upstream/build/onsyuri > out.log 2>&1
           code=$?
+          # ★ GBK 分支单独跑一遍：上游 GBK2UTF16::init() 里 7 处 strcpy 越界
+          #   （中文串在 UTF-8 下是 3 字节，缓冲区按 Shift-JIS 2 字节算的），
+          #   FORTIFY 下 __strcpy_chk 直接 SIGABRT —— 真机上「进游戏闪退、
+          #   日志只有 *** buffer overflow detected ***」就是这一条。
+          #   默认编码不走这个分支，所以以前的冒烟一直是绿的。
+          timeout 20 env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
+            ../upstream/build/onsyuri --enc:gbk > gbk.log 2>&1
+          gbkcode=$?
           set -e
           echo "--- exit=$code ---"
           head -60 out.log
+          echo "--- gbk exit=$gbkcode ---"
+          head -40 gbk.log
           echo "--- 断言 ---"
           if grep -qiE 'segmentation|core dumped|double free' out.log; then
             echo "FAIL: 进程崩了"; exit 1
           fi
+          if grep -qE 'buffer overflow|overflow detected|stack smashing' gbk.log; then
+            echo "FAIL: GBK 编码表初始化越界（strcpy 缓冲区装不下 UTF-8 中文串）"; exit 1
+          fi
+          if [ "$gbkcode" != "0" ]; then
+            echo "FAIL: --enc:gbk 退出码 $gbkcode（应为 0）"; exit 1
+          fi
+          echo "OK: --enc:gbk 正常跑完，无越界"
           if ! grep -q 'bananaons:' out.log; then
             echo "FAIL: 补丁没被调用（没看到 bananaons: 前缀）"; exit 1
           fi
@@ -210,6 +228,7 @@ jobs:
             -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
             -DCMAKE_SYSROOT="$PORT" \
             -DSTATIC_PORT_ROOT="$PORT" \
+            -DCMAKE_EXE_LINKER_FLAGS="-rdynamic" \
             -DBANANA_DRM=ON
 
       - name: 交叉编译

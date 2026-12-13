@@ -5,6 +5,7 @@
 幂等：已经打过就跳过；锚点找不到就报错退出（不静默改错）。
 """
 import pathlib
+import re
 import shutil
 import sys
 
@@ -112,7 +113,94 @@ def main():
         "ONScripter: present to DRM panels",
     )])
 
-    # 4. CMake：源码列表 + Linux 构建尾部接 drm
+    # 4. coding2utf16.h：GBK 的中文串在 UTF-8 源文件里是 3 字节/字，
+    #    上游这些缓冲区是按 Shift-JIS 的 2 字节算的（SJIS 分支刚好卡满），
+    #    GBK 分支的 strcpy 全部越界。目标是静态数组、大小编译期已知，
+    #    Ubuntu 的 GCC 默认 -D_FORTIFY_SOURCE ⇒ __strcpy_chk 直接 __chk_fail
+    #    ⇒ SIGABRT(6)，表现就是「进游戏闪退」，日志里只有一行
+    #    *** buffer overflow detected ***。
+    #    实测越界 7 处：num_str +7 / START_KINSOKU +15 / END_KINSOKU +4 /
+    #    SAVE_MENU +1 / LOAD_MENU +1 / MSG_EXIST +4 / MSG_EMPTY +12。
+    #    数组都按 GBK 实际需要再留一倍余量；全仓没有代码依赖这些 sizeof。
+    coding_h = ons / "coding2utf16.h"
+    fortify_fix = {
+        "space": 8, "minus": 8, "bracket": 16,
+        "num_str": 64,
+        "DEFAULT_START_KINSOKU": 96,
+        "DEFAULT_END_KINSOKU": 32,
+        "DEFAULT_SAVE_MENU_NAME": 24,
+        "DEFAULT_LOAD_MENU_NAME": 24,
+        "DEFAULT_SAVE_ITEM_NAME": 16,
+        "MESSAGE_SAVE_EXIST": 48,
+        "MESSAGE_SAVE_EMPTY": 64,
+        "MESSAGE_SAVE_CONFIRM": 48,
+        "MESSAGE_LOAD_CONFIRM": 48,
+        "MESSAGE_RESET_CONFIRM": 48,
+        "MESSAGE_END_CONFIRM": 48,
+        "MESSAGE_YES": 16, "MESSAGE_NO": 16, "MESSAGE_OK": 16,
+        "MESSAGE_CANCEL": 24,
+    }
+    t = read_exact(coding_h)
+    changed = 0
+    for name, size in fortify_fix.items():
+        pat = re.compile(r"(char\s+(?:\w+::)?" + name + r"\[)(\d+)(\])")
+        t2, n = pat.subn(lambda m: m.group(1) + str(size) + m.group(3), t)
+        if n == 1 and t2 != t:
+            changed += 1
+        t = t2
+    write_exact(coding_h, t)
+    print("  ok    coding2utf16.h: 放大 %d 个缓冲区（GBK 三字节）" % changed)
+
+    # 定义在 .cpp 里还有一份尺寸，两份必须一致，否则编译期就冲突。
+    coding_c = ons / "coding2utf16.cpp"
+    t = read_exact(coding_c)
+    changed = 0
+    for name, size in fortify_fix.items():
+        pat = re.compile(r"(Coding2UTF16::" + name + r"\[)(\d+)(\])")
+        t2, n = pat.subn(lambda m: m.group(1) + str(size) + m.group(3), t)
+        if n == 1 and t2 != t:
+            changed += 1
+        t = t2
+    write_exact(coding_c, t)
+    print("  ok    coding2utf16.cpp: 同步 %d 个定义" % changed)
+
+    # 5. 崩了要留调用栈。之前只有一行 *** buffer overflow detected ***，
+    #    到底哪一处越界全靠猜。用 constructor 注册，不动 main ——
+    #    改 main 的锚点会和上面那条 setenv 补丁互相踩（踩过一次）。
+    #    栈里的函数名靠 -rdynamic（CI 里加 CMAKE_EXE_LINKER_FLAGS）。
+    patch(ons / "onscripter_main.cpp", [(
+        '#include "version.h"\n#include "stdlib.h"\n',
+        '#include "version.h"\n#include "stdlib.h"\n'
+        "\n"
+        "#ifdef BANANA_DRM\n"
+        "#include <csignal>\n"
+        "#include <cstdio>\n"
+        "#include <execinfo.h>\n"
+        "#include <unistd.h>\n"
+        "\n"
+        "static void banana_fatal_signal(int sig)\n"
+        "{\n"
+        "    void *bt[48];\n"
+        "    int n = backtrace(bt, 48);\n"
+        "    fprintf(stderr, \"\\n=== 引擎收到信号 %d，调用栈（新到旧）===\\n\", sig);\n"
+        "    backtrace_symbols_fd(bt, n, 2);\n"
+        "    fprintf(stderr, \"=== 栈结束 ===\\n\");\n"
+        "    _exit(128 + sig);\n"
+        "}\n"
+        "\n"
+        "/* 在 main 之前装上：abort/段错误都翻成可读的栈，别让人对着信号号猜 */\n"
+        "__attribute__((constructor)) static void banana_install_fatal_handler()\n"
+        "{\n"
+        "    signal(SIGABRT, banana_fatal_signal);\n"
+        "    signal(SIGSEGV, banana_fatal_signal);\n"
+        "    signal(SIGBUS, banana_fatal_signal);\n"
+        "    signal(SIGFPE, banana_fatal_signal);\n"
+        "}\n"
+        "#endif\n",
+        "main: fatal signal backtrace",
+    )])
+
+    # 6. CMake：源码列表 + Linux 构建尾部接 drm
     cm = root / "CMakeLists.txt"
     patch(cm, [(
         "    src/onsyuri/builtin_dll/ONScripter_effect_trig.cpp\n)\n",
