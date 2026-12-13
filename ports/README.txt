@@ -25,7 +25,7 @@ BananaOS ONScripter 双屏版
 
 依赖
   引擎是静态链接的，只要 libdrm
-  启动器要 libfreetype / libstdc++，跟 BananaOS 自带的 banana-ui 同一套
+  启动器要 libfreetype（libstdc++/libgcc 已静态链进二进制，不再依赖设备版本）
   系统里都有，不用额外装
 
 日志（闪退先看这个）
