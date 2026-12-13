@@ -697,6 +697,7 @@ int main(int argc, char **argv) {
         uint8_t *map = nullptr;
         drmModeModeInfo mode{};
         bool setOk = false, warned = false;
+        int setRc = -99, setErr = 0;
     };
     std::vector<Screen> screens;
 
@@ -801,6 +802,88 @@ int main(int argc, char **argv) {
         return 3;
     }
 
+    /* ---- 诊断：为什么画面可能不出现 ----
+     * SetCrtc 返回 0 也可能什么都看不见，两种原因：
+     *  a) 自己这块 fb 被上层 plane（菜单残留的 overlay / cursor）盖住
+     *  b) 主菜单进程还活着，它把 DRM master 又抢回去，一帧就把我们顶掉
+     * 这两条都必须在日志里留下证据，否则只能靠猜。 */
+    {
+        drmVersion *ver = drmGetVersion(drmFd);
+        if (ver) {
+            fprintf(stderr, "drm 驱动=%s %d.%d.%d\n", ver->name,
+                    ver->version_major, ver->version_minor, ver->version_patchlevel);
+            drmFreeVersion(ver);
+        }
+    }
+
+    for (auto &s : screens) {
+        drmModePlaneRes *pr = drmModeGetPlaneResources(drmFd);
+        if (!pr) { fprintf(stderr, "  读不到 plane 列表: %s\n", strerror(errno)); break; }
+        for (uint32_t i = 0; i < pr->count_planes; ++i) {
+            drmModePlane *p = drmModeGetPlane(drmFd, pr->planes[i]);
+            if (!p) continue;
+            if (p->crtc_id != s.crtcId) { drmModeFreePlane(p); continue; }
+
+            /* plane 的 type 在属性里：0=OVERLAY 1=PRIMARY 2=CURSOR（内核枚举顺序） */
+            int ptype = -1;
+            drmModeObjectProperties *props =
+                drmModeObjectGetProperties(drmFd, p->plane_id, DRM_MODE_OBJECT_PLANE);
+            if (props) {
+                for (uint32_t k = 0; k < props->count_props; ++k) {
+                    drmModePropertyRes *pr2 = drmModeGetProperty(drmFd, props->props[k]);
+                    if (!pr2) continue;
+                    if (strcmp(pr2->name, "type") == 0) ptype = int(props->prop_values[k]);
+                    drmModeFreeProperty(pr2);
+                }
+                drmModeFreeObjectProperties(props);
+            }
+            fprintf(stderr, "  plane %u crtc=%u fb=%u type=%d(%s)\n",
+                    p->plane_id, p->crtc_id, p->fb_id, ptype,
+                    ptype == 1 ? "primary" : ptype == 0 ? "overlay" : ptype == 2 ? "cursor" : "?");
+
+            /* 非 primary 还挂着别人的 fb，就是盖在我们上面那层，关掉。
+             * primary 绝对不能碰 —— 那正是 SetCrtc 挂上去的我们自己。 */
+            if (ptype != 1 && p->fb_id != 0) {
+                int rc = drmModeSetPlane(drmFd, p->plane_id, s.crtcId, 0, 0,
+                                         0, 0, 0, 0, 0, 0, 0, 0);
+                fprintf(stderr, "    关掉这层非主 plane: rc=%d %s\n", rc, rc ? strerror(errno) : "ok");
+            }
+            drmModeFreePlane(p);
+        }
+        drmModeFreePlaneResources(pr);
+    }
+
+    /* 谁还开着 /dev/dri —— 主菜单如果还活着，它会来回抢 master */
+    {
+        DIR *pd = opendir("/proc");
+        if (pd) {
+            while (auto *e = readdir(pd)) {
+                if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+                std::string base = std::string("/proc/") + e->d_name;
+                char comm[64] = "";
+                FILE *cf = fopen((base + "/comm").c_str(), "r");
+                if (!cf) continue;
+                if (!fgets(comm, sizeof comm, cf)) { fclose(cf); continue; }
+                fclose(cf);
+                for (char *q = comm; *q; ++q) if (*q == '\n') *q = 0;
+                DIR *fd = opendir((base + "/fd").c_str());
+                if (!fd) continue;
+                bool hasDri = false;
+                while (auto *f = readdir(fd)) {
+                    if (f->d_name[0] == '.') continue;
+                    char buf[256];
+                    ssize_t n = readlink((base + "/fd/" + f->d_name).c_str(), buf, sizeof buf - 1);
+                    if (n <= 0) continue;
+                    buf[n] = 0;
+                    if (strncmp(buf, "/dev/dri/", 9) == 0) { hasDri = true; break; }
+                }
+                closedir(fd);
+                if (hasDri) fprintf(stderr, "  开着 DRM 的进程: %s (pid %s)\n", comm, e->d_name);
+            }
+            closedir(pd);
+        }
+    }
+
     Canvas cv;
     auto blit = [&]() {
         for (auto &s : screens) {
@@ -812,6 +895,8 @@ int main(int argc, char **argv) {
             }
             int rc = drmModeSetCrtc(drmFd, s.crtcId, s.fbId, 0, 0,
                                     &s.conn->connector_id, 1, &s.mode);
+            s.setRc = rc;
+            s.setErr = errno;
             if (rc == 0) {
                 s.setOk = true;
             } else if (!s.warned) {
@@ -819,6 +904,14 @@ int main(int argc, char **argv) {
                 s.warned = true;
                 fprintf(stderr, "WARN: SetCrtc(crtc %u conn %u) failed: %s\n",
                         s.crtcId, s.conn->connector_id, strerror(errno));
+                /* 典型原因：别人还握着 DRM master。抢一次再试（net-boost 同款） */
+                if (drmSetMaster(drmFd) == 0) {
+                    rc = drmModeSetCrtc(drmFd, s.crtcId, s.fbId, 0, 0,
+                                        &s.conn->connector_id, 1, &s.mode);
+                    fprintf(stderr, "  抢到 master 后重试 SetCrtc: rc=%d %s\n",
+                            rc, rc ? strerror(errno) : "ok");
+                    s.setRc = rc;
+                }
             }
         }
     };
@@ -833,6 +926,20 @@ int main(int argc, char **argv) {
         }
         screens.clear();
     };
+
+    /* 开机自检：先推一屏纯品红 400ms。
+     * 用户只要回答"有没有闪一下紫色"，就能把问题切成两半：
+     *  闪了  = 面板确实由我们驱动，问题在内容/合成
+     *  没闪  = CRTC 根本不是这块面板的来源，或 master 已被别人抢回 */
+    {
+        Canvas hot(W, H);
+        hot.px.assign(size_t(W) * H, 0xFFFF00FFu);
+        cv = hot;
+        blit();
+        usleep(400000);
+        cv = Canvas();
+        fprintf(stderr, "自检：已推一屏品红 400ms\n");
+    }
 
     /* ---- 输入：不认 A/B 键码，只认"按了多久" ----
      * 这台机器物理 A 发出 BTN_EAST（Nintendo 布局），老代码把 BTN_EAST 当返回，
@@ -964,12 +1071,32 @@ int main(int argc, char **argv) {
     fprintf(stderr, "--- 进入主循环：games=%d 屏数=%d ---\n",
             int(games.size()), int(screens.size()));
 
+    bool probed = false;
     while (!quit) {
         if (dirty) {
             if (page == 0) renderList(cv, font, cfg, games, sel, scroll, sys);
             else renderSettings(cv, font, cfg, settingSel);
             blit();
             dirty = false;
+
+            /* 首次上屏后回读两次：CRTC 上挂的还是不是我们这块 fb？
+             * SetCrtc 返回 0 不算证据，"回读到的 buffer_id 是我们"才算。
+             * 隔两次是为了抓"先上去、随后被别人一帧顶掉"的情况。 */
+            if (!probed) {
+                probed = true;
+                for (int round = 0; round < 2; ++round) {
+                    usleep(round == 0 ? 300000 : 900000);
+                    for (auto &s : screens) {
+                        drmModeCrtc *now = drmModeGetCrtc(drmFd, s.crtcId);
+                        fprintf(stderr, "  回读#%d crtc %u: 挂着的 fb=%u 我们=%u %s"
+                                        "（SetCrtc rc=%d %s）\n",
+                                round + 1, s.crtcId, now ? now->buffer_id : 0u, s.fbId,
+                                (now && now->buffer_id == s.fbId) ? "是我们的" : "被别人顶掉了",
+                                s.setRc, s.setRc ? strerror(s.setErr) : "ok");
+                        if (now) drmModeFreeCrtc(now);
+                    }
+                }
+            }
         }
 
         std::vector<pollfd> pfds;
