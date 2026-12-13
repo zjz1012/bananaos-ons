@@ -2,14 +2,21 @@
 # BananaOS ONS（RetroArch 核心版）
 #
 # 为什么走这条路：
-#   上游 OnscripterYuri 自带的 SDL2 在这台机器上一个可用的视频后端都没有
-#   （kmsdrm / fbcon / fbdev / x11 / wayland 全部 "not available"，
-#     只有 dummy 和 offscreen 能"起来" —— 那就是有声音、全黑）。
-#   而 BananaOS 本身就是 RetroArch，显示/按键/音频全由 RetroArch 负责。
-#   所以这里不碰任何显示后端，只把上游的 libretro 核心交给 RetroArch。
+#   官方 onsyuri 自带的 SDL2 在这台机器上一个视频后端都没有
+#   （kmsdrm / fbcon / fbdev / x11 / wayland 全 "not available"，只有 dummy/offscreen
+#    能"起来"）—— 那就是有声音、全黑。BananaOS 本身就是 RetroArch，
+#   显示/按键/音频全交给 RetroArch，SDL 缺什么后端都无所谓。
+#
+# 这一版加了「三段试验」：实机上 RetroArch 的 GL/KMS 全都初始化成功了、
+# 日志里也有 New FB，但屏幕是黑的。这时只有两种可能，光看日志区分不出来：
+#   A. 核心在送黑帧    B. 核心在送正常帧，但输出端（哪块屏/哪个 connector）不对
+# 所以一次跑三段，各有明确的日志标记：
+#   试验1  RetroArch 自带菜单（不加载核心）→ 能看见菜单 = 显示链路是通的
+#   试验2  游戏，默认输出                → 日志里有核心送帧的非黑像素比例
+#   试验3  游戏，video_monitor_index=1   → 双屏机器画面可能跑到另一块屏
 #
 # 用法：进 Ports 点「ONS核心」。选游戏规则同 ONS直跑：
-#   1. 命令行给路径  2. <ons目录>/core-game.txt 写一行目录名  3. 自动找剧本
+#   1. 命令行给路径  2. <核心目录>/core-game.txt 写一行目录名  3. 自动找剧本
 
 case "$0" in
     */*) SCRIPT_DIR=$(cd "${0%/*}" 2>/dev/null && pwd) ;;
@@ -55,19 +62,12 @@ RA=""
 for p in /usr/bin/retroarch /usr/local/bin/retroarch /data/banana/retroarch/retroarch; do
     [ -z "$RA" ] && [ -x "$p" ] && RA="$p"
 done
-if [ -z "$RA" ]; then
-    log "MISSING: 找不到 retroarch"
-    for d in /usr/bin /usr/local/bin /data/banana; do
-        [ -d "$d" ] || continue
-        { ls -l "$d" 2>&1 | grep -i retro | head -5; } | while read -r l; do log "  $l"; done
-    done
-    exit 1
-fi
+if [ -z "$RA" ]; then log "MISSING: 找不到 retroarch"; exit 1; fi
 log "RETROARCH=$RA"
 
-# 沿用设备上已有的配置（视频驱动、按键映射、音频都靠它，不要自己造）
 RACFG=""
-for c in /data/retroarch/retroarch.cfg /roms/retroarch/retroarch.cfg \
+for c in /data/home/.config/retroarch/retroarch.cfg \
+         /data/retroarch/retroarch.cfg /roms/retroarch/retroarch.cfg \
          /data/banana/retroarch/retroarch.cfg "$HOME/.config/retroarch/retroarch.cfg"; do
     [ -z "$RACFG" ] && [ -f "$c" ] && RACFG="$c"
 done
@@ -97,30 +97,59 @@ if [ -z "$GAME" ]; then
     done
 fi
 if [ -z "$GAME" ]; then log "MISSING: 没找到游戏目录"; exit 1; fi
-log "GAME=$GAME"
 
-# 核心把 content 的所在目录当作游戏根目录，所以给一个真实存在的文件；
-# 目录本身在某些 RetroArch 版本上会被判成「不支持的内容」。
 CONTENT=""
 for f in 0.txt nscript.dat 00.txt 0.utf; do
     [ -f "$GAME/$f" ] && { CONTENT="$GAME/$f"; break; }
 done
 [ -n "$CONTENT" ] || CONTENT="$GAME"
+log "GAME=$GAME"
 log "CONTENT=$CONTENT"
 
-# ---------------------------------------------------------------- 起 RetroArch
-# 只加最小覆盖：退出游戏就退 RetroArch，不要落回菜单让人以为卡住。
-OVER=/tmp/ons-core-override.cfg
-{
-    echo 'quit_on_close_content = "true"'
-    echo 'video_fullscreen = "true"'
-} > "$OVER" 2>/dev/null
+# ---------------------------------------------------------------- 三段试验
+# 核心那边由 ONS_CORE_STATS 每 30 帧往 stderr 写一行非黑像素比例；
+# RetroArch 会把核心的 stderr 抄进本日志，所以这里只负责把三段分清楚。
+PASS1=10
+PASS2=15
+PASS3=15
 
-set -- --verbose -L "$CORE" --appendconfig "$OVER" "$CONTENT"
-[ -n "$RACFG" ] && set -- --config "$RACFG" "$@"
-log "exec: $RA $*"
-"$RA" "$@" >> "$CARDLOG" 2>&1
-rc=$?
-log "retroarch exit rc=$rc"
-sleep 1
-exit $rc
+CFG1=/tmp/ons-core-cfg1.cfg
+CFG2=/tmp/ons-core-cfg2.cfg
+printf '%s\n' 'quit_on_close_content = "true"' 'video_fullscreen = "true"' > "$CFG1"
+printf '%s\n' 'quit_on_close_content = "true"' 'video_fullscreen = "true"' \
+              'video_monitor_index = "1"' > "$CFG2"
+
+setcfg=""
+[ -n "$RACFG" ] && setcfg="--config $RACFG"
+
+# 试验1：只开 RetroArch 菜单，不加载核心。
+#   菜单都黑 → 问题在输出端，跟 ONS 核心无关，就别再折腾核心了。
+log ""
+log "===== 试验1：RetroArch 菜单（$PASS1 秒，不加载核心）====="
+log "  屏幕现在应该有：RetroArch 自带菜单（黑底 + 一排图标/文字）"
+timeout "$PASS1" "$RA" $setcfg --verbose >> "$CARDLOG" 2>&1
+log "  试验1 结束 rc=$?"
+
+# 试验2：游戏，默认输出
+log ""
+log "===== 试验2：游戏，默认输出（$PASS2 秒）====="
+log "  屏幕现在应该有：游戏画面（开场/标题）"
+log "  exec: $RA -L $CORE $CONTENT"
+ONS_CORE_STATS=1 timeout "$PASS2" "$RA" $setcfg --verbose \
+    -L "$CORE" --appendconfig "$CFG1" "$CONTENT" >> "$CARDLOG" 2>&1
+log "  试验2 结束 rc=$?"
+
+# 试验3：游戏，强制第二块屏（双屏机器）
+log ""
+log "===== 试验3：游戏，video_monitor_index=1（$PASS3 秒）====="
+log "  屏幕现在应该有：同上，但输出到第二块屏"
+ONS_CORE_STATS=1 timeout "$PASS3" "$RA" $setcfg --verbose \
+    -L "$CORE" --appendconfig "$CFG2" "$CONTENT" >> "$CARDLOG" 2>&1
+log "  试验3 结束 rc=$?"
+
+log ""
+log "=== 完 ==="
+log "把本日志发回来，并说一句：试验1/2/3 里哪几段屏幕上真有东西。"
+log "日志里 [core-stats] 是核心实际送出的帧（非黑像素 0% = 核心自己在送黑屏）。"
+sleep 2
+exit 0

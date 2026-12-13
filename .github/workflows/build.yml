@@ -302,6 +302,12 @@ jobs:
       - name: 放大编码表缓冲区
         run: python3 tools/fortify_fix.py upstream/src/onsyuri
 
+      # 实机：RetroArch 的 GL/KMS 全绿、日志有 New FB，但屏幕全黑，声音正常。
+      # 光看日志区分不了「核心送黑帧」和「送正常帧但输出端不对」，
+      # 所以在核心的 RefreshVideo 里加一行统计数据（默认关，靠 ONS_CORE_STATS 开）。
+      - name: 加视频统计探针
+        run: python3 tools/patch_core_debug.py upstream/src/onsyuri_libretro
+
       - name: 写 aarch64 toolchain
         run: |
           cat > /tmp/aarch64.cmake <<'EOF'
@@ -353,6 +359,11 @@ jobs:
             echo "FAIL: 还依赖 GLIBCXX（-static-libstdc++ 没生效）"; exit 1
           fi
           echo "OK: 无 GLIBCXX 依赖"
+          # 探针必须真的在产物里，否则实机跑一轮回来日志里一行统计都没有
+          if ! grep -aq 'core-stats' "$SO"; then
+            echo "FAIL: 产物里没有视频统计探针"; exit 1
+          fi
+          echo "OK: 视频统计探针在"
 
       - name: 打包（入口脚本 + 核心）
         run: |
