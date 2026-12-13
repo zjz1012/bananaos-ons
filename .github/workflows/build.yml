@@ -116,23 +116,28 @@ jobs:
 
       - name: 备齐 libdrm (arm64)
         run: |
+          # 不走 apt 多架构：runner 的主源是 azure.archive.ubuntu.com，
+          # 加了 arm64 源之后 apt-get update 会 404 并返回 100，把整个 step 拖挂。
+          # 直接从 ports 索引里捞 deb 解包，可控得多。
           PORT=upstream/thirdparty/build/arch_linuxa64
-          test -d "$PORT" || { echo "! 没有 arch_linuxa64"; exit 1; }
-          sudo dpkg --add-architecture arm64
-          echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy main universe" \
-            | sudo tee /etc/apt/sources.list.d/arm64.list >/dev/null
-          # 主源限定成 amd64，否则 apt 会去 ports 上找 amd64 包
-          sudo sed -i -E 's|^deb (\[[^]]*\] )?http://(archive\|security)\.ubuntu\.com|deb [arch=amd64] http://\2.ubuntu.com|' \
-            /etc/apt/sources.list || true
-          sudo sed -i -E 's|^deb http://(archive\|security)\.ubuntu\.com|deb [arch=amd64] http://\1.ubuntu.com|' \
-            /etc/apt/sources.list || true
-          grep -E '^deb ' /etc/apt/sources.list || true
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libdrm-dev:arm64
-          # 塞进 STATIC_PORT_ROOT，让 CMAKE_SYSROOT 下的链接器找得到
-          sudo cp -a /usr/lib/aarch64-linux-gnu/libdrm.so* "$PORT/lib/" 2>/dev/null || true
-          sudo cp -a /usr/include/xf86drm.h /usr/include/xf86drmMode.h "$PORT/include/"
-          sudo cp -a /usr/include/libdrm "$PORT/include/" 2>/dev/null || true
+          test -d "$PORT" || { echo "FAIL: 没有 arch_linuxa64"; exit 1; }
+          BASE=http://ports.ubuntu.com/ubuntu-ports/pool/main/libd/libdrm
+          IDX=$(curl -fsSL "$BASE/")
+          DEV=$(echo "$IDX" | grep -oE 'libdrm-dev_[0-9][^"]*_arm64\.deb' | sort -u | tail -1)
+          RUN=$(echo "$IDX" | grep -oE 'libdrm2_[0-9][^"]*_arm64\.deb'   | sort -u | tail -1)
+          echo "dev: $DEV"; echo "run: $RUN"
+          test -n "$DEV" -a -n "$RUN" || { echo "FAIL: ports 索引里没找到 libdrm"; exit 1; }
+          curl -fsSL -o /tmp/libdrm-dev.deb "$BASE/$DEV"
+          curl -fsSL -o /tmp/libdrm2.deb    "$BASE/$RUN"
+
+          mkdir -p /tmp/drm-arm64 && cd /tmp/drm-arm64
+          dpkg-deb -x /tmp/libdrm-dev.deb .
+          dpkg-deb -x /tmp/libdrm2.deb    .
+
+          A="usr/lib/aarch64-linux-gnu"
+          cp -a usr/include/. "$OLDPWD/$PORT/include/"
+          cp -a "$A"/libdrm.so* "$OLDPWD/$PORT/lib/"
+          cd "$OLDPWD"
           ls -la "$PORT"/lib/libdrm* "$PORT"/include/xf86drm*
 
       - name: 打补丁
