@@ -1,0 +1,85 @@
+#!/bin/sh
+# BananaOS ONS 直跑 —— 照搬开源掌机（ArkOS / muOS / PortMaster）端口的最简做法：
+# 入口脚本只做两件事，**不进任何自绘界面、不碰 DRM**，然后 exec 引擎。
+#
+#   cd 进游戏目录 → exec onsyuri
+#
+# 别人的 ONS 端口就是这么起的：谁在系统前面占着屏幕，系统退出时已经交还，
+# 引擎自己用 SDL 的 kmsdrm 拿屏。我们之前多塞了一个自绘 UI 在中间，
+# 「UI 建 fb → 交还 master → 子进程再抢回来」这一来一回，就是黑屏的来源。
+#
+# 选游戏（没有界面，所以按顺序定）：
+#   1. 命令行给路径：  ONS直跑.sh /roms/ons/haison
+#   2. /roms/ons/direct-game.txt 里写一行目录名（想指定就建这个文件）
+#   3. /roms/ons 下只有一个游戏目录时，直接用那个
+#   4. 有多个又没指定：按名字排序取第一个，并把清单写进日志
+
+case "$0" in
+    */*) SCRIPT_DIR=$(cd "${0%/*}" 2>/dev/null && pwd) ;;
+    *)   SCRIPT_DIR=$(pwd) ;;
+esac
+[ -n "$SCRIPT_DIR" ] || SCRIPT_DIR=$(pwd)
+
+CARDLOG=/roms/ons-direct.log
+[ -w /roms ] || CARDLOG=/data/roms/ons-direct.log
+if ! { : >> "$CARDLOG"; } 2>/dev/null; then CARDLOG=/dev/null; fi
+log() { { echo "$*" >> "$CARDLOG"; } 2>/dev/null; }
+
+: 2>/dev/null > "$CARDLOG"
+log "=== ONS 直跑 $(date 2>/dev/null) ==="
+
+ONS_ROOT=""
+try_root() { if [ -z "$ONS_ROOT" ] && [ -f "$1/onsyuri" ]; then ONS_ROOT="$1"; fi; }
+try_root /data/ons
+try_root "$SCRIPT_DIR/ons"
+try_root /roms/ports/ons
+try_root /data/roms/ports/ons
+try_root "$SCRIPT_DIR"
+[ -z "$ONS_ROOT" ] && try_root /roms/ons
+if [ -z "$ONS_ROOT" ]; then log "MISSING: 找不到 onsyuri"; exit 1; fi
+ENGINE="$ONS_ROOT/onsyuri"
+chmod +x "$ENGINE" 2>/dev/null
+log "ONS_ROOT=$ONS_ROOT"
+
+# ---------------------------------------------------------------- 挑游戏
+GAME=""
+[ -n "$1" ] && [ -d "$1" ] && GAME="$1"
+if [ -z "$GAME" ] && [ -f /roms/ons/direct-game.txt ]; then
+    N=$(head -n 1 /roms/ons/direct-game.txt 2>/dev/null | tr -d '\r\n')
+    [ -d "/roms/ons/$N" ] && GAME="/roms/ons/$N"
+fi
+if [ -z "$GAME" ]; then
+    N=0
+    for d in /roms/ons/*; do
+        [ -d "$d" ] || continue
+        case "$d" in */selftest) continue ;; esac
+        N=$((N + 1))
+        [ -z "$GAME" ] && GAME="$d"
+        log "  候选：$d"
+    done
+    log "  候选数=$N（没指定时用第一个）"
+fi
+if [ -z "$GAME" ]; then log "MISSING: /roms/ons 下没有游戏目录"; exit 1; fi
+
+ENC=gbk
+log "GAME=$GAME  ENC=$ENC"
+cd "$GAME" || { log "MISSING: 进不去 $GAME"; exit 1; }
+{ ls -1 2>&1 | head -8; } | while read -r l; do log "    $l"; done
+
+# ---------------------------------------------------------------- 起引擎
+# 显示：钉 kmsdrm + 软件渲染。这台机器没有 X/Wayland，SDL 自动探测失败时会
+# 静默退到 dummy（有声音、全黑），所以必须钉死，让它要么真上屏要么明确报错。
+# 音频：不动（现在声音是好的，别去碰）。
+SDL_VIDEODRIVER=kmsdrm
+SDL_RENDER_DRIVER=software
+SDL_FRAMEBUFFER_ACCELERATION=0
+export SDL_VIDEODRIVER SDL_RENDER_DRIVER SDL_FRAMEBUFFER_ACCELERATION
+
+log "exec: $ENGINE --enc:$ENC --root \"$GAME\""
+log "（引擎退出后回车才能回 Ports，别按电源键）"
+"$ENGINE" --enc:"$ENC" --root "$GAME" >> "$CARDLOG" 2>&1
+rc=$?
+log "engine exit rc=$rc"
+# 留一屏给别人看（没用 TTY 也最多停 2 秒）
+sleep 2
+exit $rc

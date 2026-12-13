@@ -503,19 +503,21 @@ jobs:
           mv /tmp/stage/ons/onsyuri_aarch64_bananaos /tmp/stage/ons/onsyuri
           cp "ports/ONS模拟器.sh" /tmp/stage/ons/
           cp "ports/ONS自检.sh" /tmp/stage/ons/
+          cp "ports/ONS直跑.sh" /tmp/stage/ons/
           cp "ports/README.txt" /tmp/stage/ons/
           cp -r dist/assets /tmp/stage/ons/assets
           mkdir -p /tmp/stage/ons/save
           # 可执行位必须在打包前给：zip 保存的是源文件的 mode，
           # 从 Windows 提交的文件常常是 644，解到卡上就跑不起来。
           chmod 755 /tmp/stage/ons/ONS模拟器.sh /tmp/stage/ons/ONS自检.sh \
-                    /tmp/stage/ons/ons-ui /tmp/stage/ons/onsyuri
-          chmod +x "ports/ONS模拟器.sh" "ports/ONS自检.sh"
+                    /tmp/stage/ons/ONS直跑.sh /tmp/stage/ons/ons-ui /tmp/stage/ons/onsyuri
+          chmod +x "ports/ONS模拟器.sh" "ports/ONS自检.sh" "ports/ONS直跑.sh"
           cd /tmp/stage && zip -qr9 /tmp/ons-loader-full.zip ons
           # 根目录再放一份入口脚本：整包解到 roms/ports 的话，脚本正好落在该在的地方
           # （ons/ 会被入口脚本自己认出来，见 ports/ONS模拟器.sh 里的 try_root）
           zip -qj9 /tmp/ons-loader-full.zip "$GITHUB_WORKSPACE/ports/ONS模拟器.sh"
           zip -qj9 /tmp/ons-loader-full.zip "$GITHUB_WORKSPACE/ports/ONS自检.sh"
+          zip -qj9 /tmp/ons-loader-full.zip "$GITHUB_WORKSPACE/ports/ONS直跑.sh"
           # 打包自检：这三样少一个，设备上就是闪退
           for f in ons/ons-ui ons/onsyuri ons/assets/fusion-pixel-12px-proportional-zh_hans.ttf; do
             test -f "$f" || { echo "FAIL: 包里缺 $f"; exit 1; }
@@ -527,13 +529,16 @@ jobs:
           m=$(unzip -l /tmp/ons-loader-full.zip | grep -c 'ONS自检\.sh')
           echo "自检脚本份数=$m（应为 2：包根 + ons/ 内）"
           test "$m" -ge 2 || { echo "FAIL: 包根缺 ONS自检.sh"; exit 1; }
+          k=$(unzip -l /tmp/ons-loader-full.zip | grep -c 'ONS直跑\.sh')
+          echo "直跑脚本份数=$k（应为 2）"
+          test "$k" -ge 2 || { echo "FAIL: 包根缺 ONS直跑.sh"; exit 1; }
           # 入口脚本进包必须是 755，否则 Ports 菜单点不动（Windows 提交的常是 644）
           unzip -Z /tmp/ons-loader-full.zip \
-            | grep -E '(ONS模拟器|ONS自检|ons-ui|onsyuri)$' > /tmp/modes.txt || true
+            | grep -E '(ONS模拟器|ONS自检|ONS直跑|ons-ui|onsyuri)$' > /tmp/modes.txt || true
           cat /tmp/modes.txt
           N=$(wc -l < /tmp/modes.txt)
-          echo "带执行位的条目=$N（应为 6：2 个入口 ×2 份 + ons-ui + onsyuri）"
-          test "$N" -ge 6 || { echo "FAIL: 条目没列全，上面的 glob 没匹配上"; exit 1; }
+          echo "带执行位的条目=$N（应为 8：3 个入口 ×2 份 + ons-ui + onsyuri）"
+          test "$N" -ge 8 || { echo "FAIL: 条目没列全，上面的 glob 没匹配上"; exit 1; }
           if grep -vE '^-rwx' /tmp/modes.txt | grep -q .; then
             echo "FAIL: 上面这些没有可执行位，设备上点不动"; exit 1
           fi
