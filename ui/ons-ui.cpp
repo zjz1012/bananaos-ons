@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
 #include <ctime>
 #include <string>
 #include <vector>
@@ -674,21 +675,45 @@ int main(int argc, char **argv) {
     uint32_t crtcId = enc ? enc->crtc_id : (res->count_crtcs > 0 ? res->crtcs[0] : 0);
     drmModeModeInfo mode = conn->modes[0];
     drmModeCrtc *saved = drmModeGetCrtc(drmFd, crtcId);
+    fprintf(stderr, "crtc=%u mode=%dx%d clock=%d saved=%p\n",
+            crtcId, mode.hdisplay, mode.vdisplay, mode.clock, (void *)saved);
 
+    /* 每个失败点都要留下 errno —— 静默 return 等于把现场丢掉 */
     drm_mode_create_dumb creq{};
     creq.width = mode.hdisplay;
     creq.height = mode.vdisplay;
     creq.bpp = 32;
-    if (drmIoctl(drmFd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0) return 1;
+    if (drmIoctl(drmFd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0) {
+        fprintf(stderr, "FATAL: CREATE_DUMB(%dx%d) failed: %s\n",
+                creq.width, creq.height, strerror(errno));
+        return 3;
+    }
+    fprintf(stderr, "dumb ok %ux%u pitch=%u size=%u handle=%u\n",
+            creq.width, creq.height, creq.pitch, creq.size, creq.handle);
+
     uint32_t fbId = 0;
-    drmModeAddFB(drmFd, creq.width, creq.height, 24, 32, creq.pitch, creq.handle, &fbId);
+    if (drmModeAddFB(drmFd, creq.width, creq.height, 24, 32, creq.pitch, creq.handle, &fbId)) {
+        fprintf(stderr, "FATAL: AddFB failed: %s\n", strerror(errno));
+        return 4;
+    }
     drm_mode_map_dumb mreq{};
     mreq.handle = creq.handle;
-    drmIoctl(drmFd, DRM_IOCTL_MODE_MAP_DUMB, &mreq);
+    if (drmIoctl(drmFd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0) {
+        fprintf(stderr, "FATAL: MAP_DUMB failed: %s\n", strerror(errno));
+        return 5;
+    }
+    /* mmap 不检查就是向 (void*)-1 写像素，直接段错误。必须挡。 */
     uint8_t *fbMap = (uint8_t *)mmap(nullptr, creq.size, PROT_READ | PROT_WRITE,
                                      MAP_SHARED, drmFd, mreq.offset);
+    if (fbMap == MAP_FAILED) {
+        fprintf(stderr, "FATAL: mmap(%u, off=%u) failed: %s\n",
+                creq.size, mreq.offset, strerror(errno));
+        return 6;
+    }
+    fprintf(stderr, "fb mapped ok\n");
 
     Canvas cv;
+    bool crtcFailed = false;
     auto blit = [&]() {
         for (int y = 0; y < int(creq.height); ++y) {
             int sy = y * cv.h / int(creq.height);
@@ -696,7 +721,12 @@ int main(int argc, char **argv) {
             for (int x = 0; x < int(creq.width); ++x)
                 row[x] = cv.px[size_t(sy) * cv.w + (x * cv.w / int(creq.width))];
         }
-        drmModeSetCrtc(drmFd, crtcId, fbId, 0, 0, &conn->connector_id, 1, &mode);
+        int rc = drmModeSetCrtc(drmFd, crtcId, fbId, 0, 0, &conn->connector_id, 1, &mode);
+        /* SetCrtc 一直失败的话屏幕永远是黑的，看起来就像闪退 —— 报一次别刷屏 */
+        if (rc != 0 && !crtcFailed) {
+            crtcFailed = true;
+            fprintf(stderr, "WARN: SetCrtc failed: %s (画面不会更新)\n", strerror(errno));
+        }
     };
 
     auto restore = [&]() {
