@@ -135,11 +135,24 @@ jobs:
           timeout 20 env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
             ../upstream/build/onsyuri --enc:gbk > gbk.log 2>&1
           gbkcode=$?
+          # ★ 空剧本测不到：真机崩在「有中文文本」的剧本上。
+          #   GBK 的 0.txt 里汉字要经过解析→UTF-16→渲染整条链路，
+          #   这条路上还有别的定长缓冲区（不一定在 coding2utf16 里）。
+          #   所以这里必须用带中文、且有一行长文本的剧本再跑一遍。
+          mkdir -p cjk && cp default.ttf cjk/
+          python3 -c 'import io; io.open("cjk/0.txt","wb").write(
+              ("*define\ngame\n*start\n这是一个中文测试，带标点符号。\n"
+               + "这是一行很长的中文文本，用来试探定长缓冲区：" + "测试" * 120 + "\n"
+               + "wait 200\nend\n").encode("gbk"))'
+          ( cd cjk && timeout 20 env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
+              ../../upstream/build/onsyuri --enc:gbk > cjk.log 2>&1 ); cjkcode=$?
           set -e
           echo "--- exit=$code ---"
           head -60 out.log
           echo "--- gbk exit=$gbkcode ---"
           head -40 gbk.log
+          echo "--- cjk(中文文本) exit=$cjkcode ---"
+          head -60 cjk/cjk.log
           echo "--- 断言 ---"
           if grep -qiE 'segmentation|core dumped|double free' out.log; then
             echo "FAIL: 进程崩了"; exit 1
@@ -150,6 +163,16 @@ jobs:
           if [ "$gbkcode" != "0" ]; then
             echo "FAIL: --enc:gbk 退出码 $gbkcode（应为 0）"; exit 1
           fi
+          # 中文文本这条必须单独断言：它才是真机崩溃的那条路径
+          if grep -qE 'buffer overflow|overflow detected|stack smashing|Segmentation' cjk/cjk.log; then
+            echo "FAIL: 中文文本路径越界（真机崩溃就是这一条）"
+            grep -nE 'overflow|signal|调用栈|onsyuri\(' cjk/cjk.log | head -20
+            exit 1
+          fi
+          if [ "$cjkcode" != "0" ]; then
+            echo "FAIL: 中文剧本退出码 $cjkcode（应为 0）"; exit 1
+          fi
+          echo "OK: 中文文本 + GBK 正常跑完"
           echo "OK: --enc:gbk 正常跑完，无越界"
           if ! grep -q 'bananaons:' out.log; then
             echo "FAIL: 补丁没被调用（没看到 bananaons: 前缀）"; exit 1
@@ -260,8 +283,12 @@ jobs:
             -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
             -DCMAKE_SYSROOT="$PORT" \
             -DSTATIC_PORT_ROOT="$PORT" \
+            -DCMAKE_C_FLAGS="-g" \
+            -DCMAKE_CXX_FLAGS="-g" \
             -DCMAKE_EXE_LINKER_FLAGS="-rdynamic" \
             -DBANANA_DRM=ON
+          # -g 不改变代码生成（还是 -Os），只是把行号表带上：
+          # 设备上崩溃地址可以用 addr2line 直接翻译成函数名，不用再猜。
 
       - name: 交叉编译
         run: cmake --build upstream/build_a64 -j"$(nproc)"
@@ -280,6 +307,17 @@ jobs:
               | grep -vE 'libc\.so|libm\.so|libgcc_s|libstdc\+\+|libdrm|ld-linux'; then
             echo "WARN: 有预期外的动态依赖，设备上可能缺库"
           fi
+
+      - name: 反查崩溃地址（把设备回传的 +0x... 翻成函数名）
+        run: |
+          BIN=upstream/build_a64/onsyuri
+          # 真机 last-run.log 里的调用栈只有 +偏移（二进制被 strip 过）。
+          # 这里带上 -g 重新编译，同一份代码的 .text 布局不变，
+          # 所以这些偏移可以直接翻译成「函数 + 行号」。
+          for a in 0x8be0c 0x2a17bc; do
+            echo "=== $a ==="
+            aarch64-linux-gnu-addr2line -f -C -i -e "$BIN" "$a" || true
+          done
 
       - name: 交叉编译像素风启动器
         run: |
@@ -362,7 +400,12 @@ jobs:
           mkdir -p dist
           cp upstream/build_a64/onsyuri dist/onsyuri_aarch64_bananaos
           cp /tmp/ons-ui dist/ons-ui
-          aarch64-linux-gnu-strip dist/onsyuri_aarch64_bananaos dist/ons-ui || true
+          # onsyuri 不再 strip：真机回传的调用栈以前只有 +0x...（符号表被抹了），
+          # 一轮上机只能换来一串偏移。保留 .symtab + -rdynamic 的 .dynsym，
+          # 下次崩了日志里直接就是函数名。只 strip 启动器省体积。
+          aarch64-linux-gnu-strip dist/ons-ui || true
+          echo "--- 导出符号数（-rdynamic 是否生效）---"
+          aarch64-linux-gnu-nm -D --defined-only dist/onsyuri_aarch64_bananaos 2>/dev/null | wc -l
           ls -lh dist/
           (
             echo "commit: ${{ github.sha }}"
