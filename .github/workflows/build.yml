@@ -383,6 +383,10 @@ jobs:
           cp "ports/README.txt" /tmp/stage/ons/
           cp -r dist/assets /tmp/stage/ons/assets
           mkdir -p /tmp/stage/ons/save
+          # 可执行位必须在打包前给：zip 保存的是源文件的 mode，
+          # 从 Windows 提交的文件常常是 644，解到卡上就跑不起来。
+          chmod 755 /tmp/stage/ons/ONS模拟器.sh /tmp/stage/ons/ons-ui /tmp/stage/ons/onsyuri
+          chmod +x "ports/ONS模拟器.sh"
           cd /tmp/stage && zip -qr9 /tmp/ons-loader-full.zip ons
           # 根目录再放一份入口脚本：整包解到 roms/ports 的话，脚本正好落在该在的地方
           # （ons/ 会被入口脚本自己认出来，见 ports/ONS模拟器.sh 里的 try_root）
