@@ -254,7 +254,7 @@ struct Font {
 
 static std::string findFont() {
     const char *paths[] = {
-        "/data/ons-loader/assets/fusion-pixel-12px-proportional-zh_hans.ttf",
+        "/data/ons/assets/fusion-pixel-12px-proportional-zh_hans.ttf",
         "/usr/share/banana/rnds/fonts/fusion-pixel-12px-proportional-zh_hans.ttf",
         "assets/fusion-pixel-12px-proportional-zh_hans.ttf",
         "ui/assets/rnds/fonts/fusion-pixel-12px-proportional-zh_hans.ttf",
@@ -284,7 +284,7 @@ struct SysInfo {
     bool compatible = true;
 };
 
-static const char *kConfigPath = "/data/ons-loader/config.ini";
+static const char *kConfigPath = "/data/ons/config.ini";
 
 static SysInfo querySys() {
     SysInfo s;
@@ -317,7 +317,7 @@ static Config loadConfig() {
 }
 
 static void saveConfig(const Config &c) {
-    ::system("mkdir -p /data/ons-loader 2>/dev/null");
+    ::system("mkdir -p /data/ons 2>/dev/null");
     std::ofstream f(kConfigPath, std::ios::trunc);
     f << "enc=" << c.enc << "\n"
       << "stretch=" << (c.stretch ? 1 : 0) << "\n"
@@ -794,8 +794,8 @@ int main(int argc, char **argv) {
             std::string encArg = "--enc:" + cfg.enc;
             std::string cmd = "BANANA_STRETCH=" + std::string(cfg.stretch ? "1" : "0") +
                               " BANANA_BOTTOM_HUD=" + std::string(cfg.bottomHud ? "1" : "0") +
-                              " /data/ons-loader/onsyuri_aarch64_bananaos " + encArg +
-                              " \"" + g.path + "\" >/data/ons-loader/last-run.log 2>&1";
+                              " /data/ons/onsyuri " + encArg +
+                              " \"" + g.path + "\" >/data/ons/last-run.log 2>&1";
             int rc = ::system(cmd.c_str());
             fprintf(stderr, "onsyuri exited with %d\n", WEXITSTATUS(rc));
 
