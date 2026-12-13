@@ -11,8 +11,52 @@ env:
   ONSYURI_TAG: v0.7.7beta
   ONSYURI_REPO: https://github.com/YuriSizuku/OnscripterYuri.git
   THIRDPARTY_URL: https://github.com/YuriSizuku/OnscripterYuri/releases/download/v0.6/thirdparty_build.tar.gz
+  PIXEL_FONT_URL: https://raw.githubusercontent.com/zjz1012/BananaLinux/HEAD/ui/assets/rnds/fonts/fusion-pixel-12px-proportional-zh_hans.ttf
 
 jobs:
+  # 像素风启动器：离屏渲染出效果图，不用上机就能看界面
+  ui-preview:
+    name: 界面预览 (320x240 -> PNG)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 装 FreeType
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ libfreetype-dev python3-pil
+
+      - name: 取像素字体（Fusion Pixel 12px，跟 BananaOS 其他外挂同一套）
+        run: |
+          mkdir -p assets
+          curl -fsSL -o assets/fusion-pixel-12px-proportional-zh_hans.ttf "$PIXEL_FONT_URL"
+          ls -lh assets/
+
+      - name: 编译（离屏模式，不碰 DRM）
+        run: |
+          g++ -O2 -std=c++17 -Wall -Wextra -DPREVIEW_ONLY ui/ons-ui.cpp \
+            -I/usr/include/freetype2 -lfreetype -o /tmp/ons-ui-preview
+
+      - name: 渲染各页面
+        run: |
+          mkdir -p previews
+          set -e
+          for m in list settings launch empty mismatch; do
+            /tmp/ons-ui-preview --preview "/tmp/ons-$m.ppm" "$m"
+            echo "rendered $m"
+          done
+          python3 -c '
+          from PIL import Image
+          for m in ("list","settings","launch","empty","mismatch"):
+              Image.open(f"/tmp/ons-{m}.ppm").save(f"previews/ons-ui-{m}.png")
+          '
+          ls -lh previews/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ons-ui-previews
+          path: previews/*.png
+
   # 第一步：在 x86_64 上把补丁 + 后端真正编译一遍，并冒烟跑。
   # 这一步的价值是「代码到底对不对」，不产出发布物。
   smoke:
@@ -47,6 +91,13 @@ jobs:
 
       - name: 打补丁
         run: python3 apply_patches.py upstream
+
+      - name: 编译像素风启动器（全量，含 DRM 路径）
+        run: |
+          g++ -O2 -std=c++17 -Wall -Wextra ui/ons-ui.cpp \
+            -I/usr/include/libdrm -I/usr/include/freetype2 \
+            -ldrm -lfreetype -o /tmp/ons-ui-full
+          file /tmp/ons-ui-full
 
       - name: 配置
         run: |
@@ -179,16 +230,49 @@ jobs:
             echo "WARN: 有预期外的动态依赖，设备上可能缺库"
           fi
 
+      - name: 交叉编译像素风启动器
+        run: |
+          # 头文件架构无关，直接用宿主的 libfreetype-dev；
+          # 库要 arm64 的，从 ports 捞 libfreetype6 解包。
+          # 运行时用设备上的 libfreetype.so.6（BananaOS 的 SDL2_TTF 依赖它）。
+          BASE=http://ports.ubuntu.com/ubuntu-ports/pool/main/f/freetype
+          FT=libfreetype6_2.11.1+dfsg-1ubuntu0.2_arm64.deb
+          if ! curl -fsSL -o "/tmp/$FT" "$BASE/$FT"; then
+            echo "直链不通，从 packages.ubuntu.com 解析"
+            FT=$(curl -fsSL "https://packages.ubuntu.com/jammy/arm64/libfreetype6/download" \
+                 | grep -oE 'libfreetype6_[^"<> ]*_arm64\.deb' | sort -u | head -1)
+            echo "解析到: $FT"
+            curl -fsSL -o "/tmp/$FT" "$BASE/$FT"
+          fi
+          rm -rf /tmp/ft-arm64 && mkdir -p /tmp/ft-arm64
+          dpkg-deb -x "/tmp/$FT" /tmp/ft-arm64
+          ls -la /tmp/ft-arm64/usr/lib/aarch64-linux-gnu/libfreetype*
+
+          aarch64-linux-gnu-g++ -O2 -std=c++17 -Wall \
+            ui/ons-ui.cpp \
+            -I/usr/include/libdrm -I/usr/include/freetype2 \
+            -L/tmp/drm-arm64/usr/lib/aarch64-linux-gnu \
+            -L/tmp/ft-arm64/usr/lib/aarch64-linux-gnu \
+            -Wl,-rpath-link,/tmp/drm-arm64/usr/lib/aarch64-linux-gnu \
+            -Wl,-rpath-link,/tmp/ft-arm64/usr/lib/aarch64-linux-gnu \
+            -ldrm -lfreetype -o /tmp/ons-ui
+          file /tmp/ons-ui
+          aarch64-linux-gnu-readelf -d /tmp/ons-ui | grep NEEDED || true
+
       - name: 命名 + 上传
         run: |
           mkdir -p dist
           cp upstream/build_a64/onsyuri dist/onsyuri_aarch64_bananaos
-          aarch64-linux-gnu-strip dist/onsyuri_aarch64_bananaos || true
+          cp /tmp/ons-ui dist/ons-ui
+          aarch64-linux-gnu-strip dist/onsyuri_aarch64_bananaos dist/ons-ui || true
           ls -lh dist/
           (
             echo "commit: ${{ github.sha }}"
             echo "onsyuri: $ONSYURI_TAG"
+            echo "--- onsyuri ---"
             aarch64-linux-gnu-readelf -d dist/onsyuri_aarch64_bananaos | grep NEEDED || true
+            echo "--- ons-ui ---"
+            aarch64-linux-gnu-readelf -d dist/ons-ui | grep NEEDED || true
           ) > dist/INFO.txt
           cat dist/INFO.txt
 

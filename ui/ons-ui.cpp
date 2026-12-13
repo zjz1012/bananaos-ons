@@ -1,0 +1,762 @@
+// ons-ui.cpp — BananaOS 像素风 ONScripter 启动器
+//
+// 技术栈照 pinyin-ui 的模子：自绘 Canvas + FreeType + DRM dumb buffer + evdev。
+// 逻辑画布固定 640x480，blit 时缩放到实际 panel。
+// 带 --preview 离屏渲染，CI 里能直接出效果图。
+//
+// 着色沿用 pinyin-ui 的 Tokyo Night 一套（0x1E2233 / 0xF5C542 / 0x7AA2F7 …），
+// 保证跟 BananaOS 其他外挂界面是同一个视觉语言。
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <fstream>
+#include <algorithm>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+
+#include <ft2build.h>
+#include FT_FREETYPE_H
+
+#ifndef PREVIEW_ONLY
+#include <dirent.h>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <linux/input.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+#endif
+
+// ---------------------------------------------------------------- 配色
+namespace color {
+constexpr uint32_t bg          = 0x1E2233;
+constexpr uint32_t grid        = 0x252A40;
+constexpr uint32_t panel       = 0x24283B;
+constexpr uint32_t panelDeep   = 0x1A1E2E;
+constexpr uint32_t border      = 0x565F89;
+constexpr uint32_t borderSoft  = 0x3B4261;
+constexpr uint32_t borderInner = 0x414868;
+
+constexpr uint32_t gold        = 0xF5C542;
+constexpr uint32_t goldDim     = 0x8A6E28;
+constexpr uint32_t blue        = 0x7AA2F7;
+constexpr uint32_t cyan        = 0x73DACA;
+constexpr uint32_t green       = 0x9ECE6A;
+constexpr uint32_t red         = 0xF7768E;
+constexpr uint32_t magenta     = 0xBB9AF7;
+
+constexpr uint32_t textHi      = 0xE0E6FF;
+constexpr uint32_t text        = 0xC0CAF5;
+constexpr uint32_t textDim     = 0x9AA5CE;
+constexpr uint32_t textMute    = 0x787C99;
+constexpr uint32_t ink         = 0x1A1B26;
+} // namespace color
+
+static constexpr int W = 640;
+static constexpr int H = 480;
+
+// 列表可视行数
+static constexpr int kRows = 5;
+static constexpr int kRowH = 58;
+
+// ---------------------------------------------------------------- Canvas
+struct Canvas {
+    int w = W, h = H;
+    std::vector<uint32_t> px;
+    Canvas(int w_ = W, int h_ = H) : w(w_), h(h_), px(size_t(w_) * h_, 0xFF1E2233) {}
+
+    inline void blendPixel(int x, int y, uint32_t argb, uint8_t alpha) {
+        if (x < 0 || x >= w || y < 0 || y >= h || alpha == 0) return;
+        uint32_t &dst = px[size_t(y) * w + x];
+        if (alpha == 255) { dst = 0xFF000000 | (argb & 0xFFFFFF); return; }
+        uint32_t sr = (argb >> 16) & 0xFF, sg = (argb >> 8) & 0xFF, sb = argb & 0xFF;
+        uint32_t dr = (dst >> 16) & 0xFF, dg = (dst >> 8) & 0xFF, db = dst & 0xFF;
+        uint32_t ia = 255 - alpha;
+        dst = 0xFF000000 | (((sr * alpha + dr * ia) / 255) << 16) |
+              (((sg * alpha + dg * ia) / 255) << 8) | ((sb * alpha + db * ia) / 255);
+    }
+
+    void fillRect(int x, int y, int rw, int rh, uint32_t col, uint8_t alpha = 255) {
+        for (int j = std::max(0, y); j < std::min(h, y + rh); ++j)
+            for (int i = std::max(0, x); i < std::min(w, x + rw); ++i)
+                blendPixel(i, j, col, alpha);
+    }
+
+    void strokeRect(int x, int y, int rw, int rh, int t, uint32_t col) {
+        fillRect(x, y, rw, t, col);
+        fillRect(x, y + rh - t, rw, t, col);
+        fillRect(x, y, t, rh, col);
+        fillRect(x + rw - t, y, t, rh, col);
+    }
+
+    void fillRoundRect(int x, int y, int rw, int rh, int r, uint32_t col, uint8_t alpha = 255) {
+        for (int j = y; j < y + rh; ++j)
+            for (int i = x; i < x + rw; ++i) {
+                int dx = 0, dy = 0;
+                if (i < x + r) dx = (x + r) - i; else if (i >= x + rw - r) dx = i - (x + rw - r - 1);
+                if (j < y + r) dy = (y + r) - j; else if (j >= y + rh - r) dy = j - (y + rh - r - 1);
+                if (dx * dx + dy * dy <= r * r) blendPixel(i, j, col, alpha);
+            }
+    }
+
+    void strokeRoundRect(int x, int y, int rw, int rh, int r, int t, uint32_t col) {
+        for (int j = y; j < y + rh; ++j)
+            for (int i = x; i < x + rw; ++i) {
+                int dx = 0, dy = 0;
+                if (i < x + r) dx = (x + r) - i; else if (i >= x + rw - r) dx = i - (x + rw - r - 1);
+                if (j < y + r) dy = (y + r) - j; else if (j >= y + rh - r) dy = j - (y + rh - r - 1);
+                if (dx * dx + dy * dy > r * r) continue;
+                int ix = x + t, iy = y + t, iw = rw - 2 * t, ih = rh - 2 * t, ir = std::max(0, r - t);
+                bool inner = false;
+                if (i >= ix && i < ix + iw && j >= iy && j < iy + ih) {
+                    int idx = 0, idy = 0;
+                    if (i < ix + ir) idx = (ix + ir) - i; else if (i >= ix + iw - ir) idx = i - (ix + iw - ir - 1);
+                    if (j < iy + ir) idy = (iy + ir) - j; else if (j >= iy + ih - ir) idy = j - (iy + ih - ir - 1);
+                    if (idx * idx + idy * idy <= ir * ir) inner = true;
+                }
+                if (!inner) blendPixel(i, j, col, 255);
+            }
+    }
+
+    /* 左圆右方的胶囊，给标签用 */
+    void pill(int x, int y, int rw, int rh, uint32_t fill, uint32_t line) {
+        fillRoundRect(x, y, rw, rh, rh / 2, fill);
+        if (line) strokeRoundRect(x, y, rw, rh, rh / 2, 1, line);
+    }
+
+    /* 背景那层 16px 网格 */
+    void gridBg() {
+        fillRect(0, 0, w, h, color::bg);
+        for (int y = 0; y < h; y += 16) fillRect(0, y, w, 1, color::grid);
+        for (int x = 0; x < w; x += 16) fillRect(x, 0, 1, h, color::grid);
+    }
+};
+
+// ---------------------------------------------------------------- 文字
+static std::vector<uint32_t> utf8Decode(const std::string &s) {
+    std::vector<uint32_t> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        uint8_t c = (uint8_t)s[i];
+        uint32_t cp = 0;
+        if (c < 0x80) { cp = c; i += 1; }
+        else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) { cp = ((c & 0x1F) << 6) | (s[i+1] & 0x3F); i += 2; }
+        else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) { cp = ((c & 0x0F) << 12) | ((s[i+1] & 0x3F) << 6) | (s[i+2] & 0x3F); i += 3; }
+        else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) { cp = ((c & 0x07) << 18) | ((s[i+1] & 0x3F) << 12) | ((s[i+2] & 0x3F) << 6) | (s[i+3] & 0x3F); i += 4; }
+        else { i += 1; continue; }
+        out.push_back(cp);
+    }
+    return out;
+}
+
+struct Font {
+    FT_Library lib = nullptr;
+    FT_Face face = nullptr;
+
+    bool load(const std::string &path) {
+        return FT_Init_FreeType(&lib) == 0 && FT_New_Face(lib, path.c_str(), 0, &face) == 0;
+    }
+
+    int measure(const std::string &text, int px) {
+        if (!face) return 0;
+        FT_Set_Pixel_Sizes(face, 0, px);
+        int w = 0;
+        for (uint32_t cp : utf8Decode(text))
+            if (FT_Load_Char(face, cp, FT_LOAD_DEFAULT) == 0) w += face->glyph->advance.x >> 6;
+        return w;
+    }
+
+    /* align: 0 左 1 居中 2 右（相对 x） */
+    void draw(Canvas &cv, const std::string &text, int x, int y, int px, uint32_t col, int align = 0) {
+        if (!face) return;
+        FT_Set_Pixel_Sizes(face, 0, px);
+        int tw = measure(text, px);
+        if (align == 1) x -= tw / 2;
+        else if (align == 2) x -= tw;
+        int penX = x, baseY = y + px;
+        for (uint32_t cp : utf8Decode(text)) {
+            if (FT_Load_Char(face, cp, FT_LOAD_RENDER) != 0) continue;
+            FT_GlyphSlot g = face->glyph;
+            int gx = penX + g->bitmap_left, gy = baseY - g->bitmap_top;
+            int pitch = g->bitmap.pitch;
+            /* FreeType 的 pitch 可能是负数（上翻位图），按绝对值取行更安全 */
+            int apitch = pitch < 0 ? -pitch : pitch;
+            for (unsigned row = 0; row < g->bitmap.rows; ++row) {
+                const unsigned char *src = pitch < 0
+                    ? g->bitmap.buffer + (g->bitmap.rows - 1 - row) * apitch
+                    : g->bitmap.buffer + row * apitch;
+                for (unsigned ci = 0; ci < g->bitmap.width; ++ci)
+                    cv.blendPixel(gx + int(ci), gy + int(row), col, src[ci]);
+            }
+            penX += g->advance.x >> 6;
+        }
+    }
+
+    /* 超过 maxW 就截断加省略号（中文按字截，不切半个字节） */
+    std::string elide(const std::string &text, int px, int maxW) {
+        if (measure(text, px) <= maxW) return text;
+        auto cps = utf8Decode(text);
+        std::string out;
+        for (size_t i = 0; i < cps.size(); ++i) {
+            uint32_t cp = cps[i];
+            std::string ch;
+            if (cp < 0x80) ch += char(cp);
+            else if (cp < 0x800) { ch += char(0xC0 | (cp >> 6)); ch += char(0x80 | (cp & 0x3F)); }
+            else if (cp < 0x10000) { ch += char(0xE0 | (cp >> 12)); ch += char(0x80 | ((cp >> 6) & 0x3F)); ch += char(0x80 | (cp & 0x3F)); }
+            else { ch += char(0xF0 | (cp >> 18)); ch += char(0x80 | ((cp >> 12) & 0x3F)); ch += char(0x80 | ((cp >> 6) & 0x3F)); ch += char(0x80 | (cp & 0x3F)); }
+            if (measure(out + ch + "…", px) > maxW) break;
+            out += ch;
+        }
+        return out + "…";
+    }
+};
+
+static std::string findFont() {
+    const char *paths[] = {
+        "/data/ons-loader/assets/fusion-pixel-12px-proportional-zh_hans.ttf",
+        "/usr/share/banana/rnds/fonts/fusion-pixel-12px-proportional-zh_hans.ttf",
+        "assets/fusion-pixel-12px-proportional-zh_hans.ttf",
+        "ui/assets/rnds/fonts/fusion-pixel-12px-proportional-zh_hans.ttf",
+    };
+    struct stat sb;
+    for (auto p : paths) if (stat(p, &sb) == 0) return p;
+    return paths[0];
+}
+
+// ---------------------------------------------------------------- 状态
+struct Config {
+    std::string enc = "gbk";      // gbk / sjis / utf8
+    bool stretch = false;         // 拉伸铺满 or 等比居中
+    bool bottomHud = true;        // 下屏信息面板
+    std::string root = "/roms/ons";
+};
+
+struct Game {
+    std::string name;   // 显示名
+    std::string path;   // 绝对路径
+    std::string enc;    // 探测到的编码（覆盖全局）
+    bool hasEnc = false;
+};
+
+struct SysInfo {
+    std::string version = "未知";
+    bool compatible = true;
+};
+
+static const char *kConfigPath = "/data/ons-loader/config.ini";
+
+static SysInfo querySys() {
+    SysInfo s;
+    std::ifstream vf("/etc/banana/version");
+    if (vf) {
+        std::getline(vf, s.version);
+        while (!s.version.empty() &&
+               (s.version.back() == '\r' || s.version.back() == '\n' || s.version.back() == ' '))
+            s.version.pop_back();
+    }
+    /* 双屏输出依赖 DSI 双 panel + libdrm，0.6.x 起稳定；未适配的大版本先锁住 */
+    s.compatible = (s.version.rfind("0.6.", 0) == 0 || s.version.rfind("0.7.", 0) == 0);
+    return s;
+}
+
+static Config loadConfig() {
+    Config c;
+    std::ifstream f(kConfigPath);
+    std::string line;
+    while (std::getline(f, line)) {
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+        if (k == "enc") c.enc = v;
+        else if (k == "stretch") c.stretch = (v == "1");
+        else if (k == "bottom_hud") c.bottomHud = (v == "1");
+        else if (k == "root") c.root = v;
+    }
+    return c;
+}
+
+static void saveConfig(const Config &c) {
+    ::system("mkdir -p /data/ons-loader 2>/dev/null");
+    std::ofstream f(kConfigPath, std::ios::trunc);
+    f << "enc=" << c.enc << "\n"
+      << "stretch=" << (c.stretch ? 1 : 0) << "\n"
+      << "bottom_hud=" << (c.bottomHud ? 1 : 0) << "\n"
+      << "root=" << c.root << "\n";
+}
+
+// ---------------------------------------------------------------- 游戏扫描
+#ifndef PREVIEW_ONLY
+static bool looksLikeOns(const std::string &dir) {
+    const char *probe[] = {"nscript.dat", "nscript.___", "0.txt", "default.ttf", "arc.nsa", "arc.sar"};
+    struct stat sb;
+    for (auto p : probe) {
+        std::string full = dir + "/" + p;
+        if (stat(full.c_str(), &sb) == 0) return true;
+    }
+    return false;
+}
+
+static void scanInto(const std::string &root, std::vector<Game> &out) {
+    DIR *d = opendir(root.c_str());
+    if (!d) return;
+    while (auto *e = readdir(d)) {
+        if (e->d_name[0] == '.') continue;
+        std::string full = root + "/" + e->d_name;
+        struct stat sb;
+        if (stat(full.c_str(), &sb) != 0 || !S_ISDIR(sb.st_mode)) continue;
+        if (!looksLikeOns(full)) continue;
+
+        Game g;
+        g.path = full;
+        g.name = e->d_name;
+        /* title.txt 优先（放一行中文名进去就行） */
+        std::ifstream tf(full + "/title.txt");
+        if (tf) {
+            std::string t;
+            std::getline(tf, t);
+            if (!t.empty()) g.name = t;
+        }
+        out.push_back(g);
+    }
+    closedir(d);
+}
+
+static std::vector<Game> scanGames(const Config &c) {
+    std::vector<Game> games;
+    scanInto(c.root, games);
+    if (c.root != "/data/ons") scanInto("/data/ons", games);
+    std::sort(games.begin(), games.end(),
+              [](const Game &a, const Game &b) { return a.name < b.name; });
+    return games;
+}
+#endif
+
+// ---------------------------------------------------------------- 绘制
+static void frame(Canvas &cv) {
+    cv.gridBg();
+    cv.fillRoundRect(24, 24, 592, 432, 14, color::panel, 240);
+    cv.strokeRoundRect(24, 24, 592, 432, 14, 2, color::border);
+}
+
+static void header(Canvas &cv, Font &f, const std::string &title, const std::string &sub,
+                   uint32_t accent = color::gold) {
+    cv.fillRoundRect(44, 44, 552, 58, 10, color::panelDeep);
+    cv.strokeRoundRect(44, 44, 552, 58, 10, 2, color::borderSoft);
+    /* 左边一条强调色 */
+    cv.fillRoundRect(44, 52, 4, 42, 2, accent);
+    f.draw(cv, title, 64, 54, 24, accent);
+    f.draw(cv, sub, 580, 66, 14, color::textDim, 2);
+}
+
+/* 主界面：游戏列表 */
+static void renderList(Canvas &cv, Font &f, const Config &c, const std::vector<Game> &games,
+                       size_t sel, int scroll, const SysInfo &sys) {
+    frame(cv);
+    header(cv, f, "ONScripter", "BananaOS 双屏版");
+
+    int listY = 116;
+    int listH = kRows * kRowH;
+
+    if (games.empty()) {
+        cv.fillRoundRect(44, listY, 552, listH, 12, color::panelDeep);
+        cv.strokeRoundRect(44, listY, 552, listH, 12, 2, color::borderSoft);
+        f.draw(cv, "没找到游戏", 320, listY + 96, 28, color::textMute, 1);
+        f.draw(cv, "把 ONS 游戏目录放进下面这个位置：", 320, listY + 148, 15, color::textDim, 1);
+        f.draw(cv, c.root, 320, listY + 178, 18, color::cyan, 1);
+        f.draw(cv, "每个游戏一个文件夹，里面要有 nscript.dat / arc.nsa", 320, listY + 214, 14, color::textMute, 1);
+    } else {
+        cv.fillRoundRect(44, listY, 552, listH, 12, color::panelDeep);
+        cv.strokeRoundRect(44, listY, 552, listH, 12, 2, color::borderSoft);
+
+        for (int row = 0; row < kRows; ++row) {
+            int idx = scroll + row;
+            if (idx >= int(games.size())) break;
+            int y = listY + 6 + row * kRowH;
+            bool on = (size_t(idx) == sel);
+            const Game &g = games[size_t(idx)];
+
+            if (on) {
+                cv.fillRoundRect(54, y, 532, kRowH - 6, 8, 0x2C3350);
+                cv.strokeRoundRect(54, y, 532, kRowH - 6, 8, 2, color::gold);
+                cv.fillRoundRect(54, y + 6, 4, kRowH - 18, 2, color::gold);
+            }
+
+            /* 序号方块 */
+            cv.fillRoundRect(70, y + 10, 30, 30, 7,
+                             on ? color::gold : color::panel, on ? 255 : 200);
+            char num[8];
+            std::snprintf(num, sizeof num, "%02d", idx + 1);
+            f.draw(cv, num, 85, y + 15, 16, on ? color::ink : color::textMute, 1);
+
+            /* 名字 */
+            int nameX = 112, nameMaxW = 340;
+            f.draw(cv, f.elide(g.name, 20, nameMaxW), nameX, y + 3, 20,
+                   on ? color::textHi : color::text);
+
+            /* 编码标签 */
+            const char *enc = g.hasEnc ? g.enc.c_str() : c.enc.c_str();
+            int ew = f.measure(enc, 13) + 18;
+            uint32_t ec = (std::string(enc) == "gbk") ? color::magenta
+                        : (std::string(enc) == "sjis") ? color::cyan : color::green;
+            cv.pill(516 - ew, y + 8, ew, 22, 0x2A2F45, ec);
+            f.draw(cv, enc, 516 - ew / 2, y + 12, 13, ec, 1);
+
+            /* 路径提示行 */
+            f.draw(cv, f.elide(g.path, 12, 400), nameX, y + 30, 12, color::textMute);
+        }
+
+        /* 滚动条 */
+        if (int(games.size()) > kRows) {
+            int trackX = 588, trackY = listY + 8, trackH = listH - 16;
+            cv.fillRoundRect(trackX, trackY, 3, trackH, 2, color::borderSoft);
+            int thumbH = std::max(24, trackH * kRows / int(games.size()));
+            int thumbY = trackY + (trackH - thumbH) * scroll /
+                         std::max(1, int(games.size()) - kRows);
+            cv.fillRoundRect(trackX, thumbY, 3, thumbH, 2, color::gold);
+        }
+    }
+
+    /* 底部状态行 */
+    int sy = 388;
+    f.draw(cv, "系统 " + sys.version, 48, sy, 13,
+           sys.compatible ? color::textMute : color::red);
+    char cnt[64];
+    std::snprintf(cnt, sizeof cnt, "%d 个游戏", int(games.size()));
+    f.draw(cv, cnt, 200, sy, 13, color::textMute);
+
+    /* 按钮 */
+    cv.fillRoundRect(44, 412, 264, 32, 8, games.empty() ? color::panel : color::gold);
+    f.draw(cv, "[A]  启动游戏", 176, 418, 17,
+           games.empty() ? color::textMute : color::ink, 1);
+
+    cv.fillRoundRect(332, 412, 264, 32, 8, color::panel);
+    cv.strokeRoundRect(332, 412, 264, 32, 8, 2, color::blue);
+    f.draw(cv, "[X]  设置      [B]  退出", 464, 418, 16, color::textHi, 1);
+}
+
+/* 设置页 */
+static void renderSettings(Canvas &cv, Font &f, const Config &c, int sel) {
+    frame(cv);
+    header(cv, f, "设置", "ONScripter 启动参数", color::blue);
+
+    struct Row { const char *label; std::string value; const char *hint; };
+    std::vector<Row> rows = {
+        {"文本编码", c.enc, "中文汉化包一般是 GBK"},
+        {"画面比例", c.stretch ? "拉伸铺满" : "等比居中", "拉伸会让 4:3 的画面变形"},
+        {"下屏面板", c.bottomHud ? "显示" : "关闭", "显示存档/回顾信息（M1 接入）"},
+        {"游戏目录", c.root, "扫这里的一级子目录"},
+    };
+
+    int y0 = 118;
+    for (int i = 0; i < int(rows.size()); ++i) {
+        int y = y0 + i * 66;
+        bool on = (i == sel);
+        cv.fillRoundRect(44, y, 552, 56, 10, on ? 0x2C3350 : color::panelDeep);
+        cv.strokeRoundRect(44, y, 552, 56, 10, on ? 2 : 1,
+                           on ? color::blue : color::borderSoft);
+        if (on) cv.fillRoundRect(44, y + 8, 4, 40, 2, color::blue);
+
+        f.draw(cv, rows[i].label, 68, y + 8, 18, on ? color::textHi : color::text);
+        f.draw(cv, rows[i].hint, 68, y + 32, 12, color::textMute);
+
+        /* 值 + 左右箭头 */
+        int vx = 480;
+        f.draw(cv, rows[i].value, vx, y + 14, 16, color::gold, 2);
+        if (on) {
+            f.draw(cv, "‹", 396, y + 12, 20, color::blue);
+            f.draw(cv, "›", 500, y + 12, 20, color::blue);
+        }
+    }
+
+    f.draw(cv, "方向键选择，左右改值，A 保存并返回", 320, 392, 13, color::textMute, 1);
+
+    cv.fillRoundRect(44, 412, 552, 32, 8, color::blue);
+    f.draw(cv, "[A]  保存并返回        [B]  放弃", 320, 418, 17, color::ink, 1);
+}
+
+/* 启动转场 */
+static void renderLaunching(Canvas &cv, Font &f, const Game &g, const Config &c) {
+    cv.gridBg();
+    cv.fillRoundRect(24, 24, 592, 432, 14, color::panel, 240);
+    cv.strokeRoundRect(24, 24, 592, 432, 14, 2, color::gold);
+
+    f.draw(cv, "正在启动", 320, 140, 20, color::textDim, 1);
+    /* 只对名字做截断，路径单独一行 */
+    f.draw(cv, f.elide(g.name, 28, 480), 320, 176, 28, color::gold, 1);
+    f.draw(cv, f.elide(g.path, 14, 480), 320, 226, 14, color::textMute, 1);
+
+    /* 进度条（装饰，引擎起来后画面就接管了） */
+    int bw = 420, bx = 110, by = 272;
+    cv.fillRoundRect(bx, by, bw, 10, 5, color::panelDeep);
+    cv.strokeRoundRect(bx, by, bw, 10, 5, 1, color::borderSoft);
+    cv.fillRoundRect(bx, by, bw * 2 / 3, 10, 5, color::gold);
+
+    f.draw(cv, "编码 " + std::string(c.enc) + "   画面 " +
+           (c.stretch ? "拉伸" : "等比"), 320, 306, 14, color::textDim, 1);
+    f.draw(cv, "首次进入大游戏可能要几秒，别按 B", 320, 344, 13, color::textMute, 1);
+}
+
+// ---------------------------------------------------------------- 输出
+static void savePPM(const Canvas &cv, const std::string &path) {
+    FILE *f = fopen(path.c_str(), "wb");
+    if (!f) return;
+    fprintf(f, "P6\n%d %d\n255\n", cv.w, cv.h);
+    for (uint32_t p : cv.px) {
+        uint8_t rgb[3] = { uint8_t((p >> 16) & 0xFF), uint8_t((p >> 8) & 0xFF), uint8_t(p & 0xFF) };
+        fwrite(rgb, 1, 3, f);
+    }
+    fclose(f);
+}
+
+// ---------------------------------------------------------------- main
+int main(int argc, char **argv) {
+    Font font;
+    if (!font.load(findFont())) {
+        fprintf(stderr, "Failed to load font\n");
+        return 1;
+    }
+
+    /* ---- 离屏预览：CI 出效果图用 ---- */
+    if (argc >= 3 && std::string(argv[1]) == "--preview") {
+        std::string out = argv[2];
+        std::string mode = (argc >= 4) ? argv[3] : "list";
+        Config c;
+        SysInfo sys{"0.7.0", true};
+
+        if (mode == "settings") {
+            Canvas cv;
+            c.enc = "gbk";
+            renderSettings(cv, font, c, 0);
+            savePPM(cv, out);
+        } else if (mode == "launch") {
+            Canvas cv;
+            Game g{"某科学的超电磁炮", "/roms/ons/toaru", "gbk"};
+            renderLaunching(cv, font, g, c);
+            savePPM(cv, out);
+        } else if (mode == "empty") {
+            Canvas cv;
+            std::vector<Game> none;
+            renderList(cv, font, c, none, 0, 0, sys);
+            savePPM(cv, out);
+        } else if (mode == "mismatch") {
+            Canvas cv;
+            std::vector<Game> gs = {
+                {"月姬", "/roms/ons/tsukihime", "gbk"},
+                {"Fate/stay night", "/roms/ons/fate", "gbk"},
+            };
+            SysInfo bad{"0.9.9", false};
+            renderList(cv, font, c, gs, 0, 0, bad);
+            savePPM(cv, out);
+        } else {
+            Canvas cv;
+            std::vector<Game> gs = {
+                {"CLANNAD 完全版", "/roms/ons/clannad", "gbk"},
+                {"月姬", "/roms/ons/tsukihime", "gbk"},
+                {"寒蝉鸣泣之时 第一章", "/roms/ons/higurashi", "gbk"},
+                {"Fate/stay night", "/roms/ons/fate", "gbk"},
+                {"车轮之国", "/roms/ons/sharyn", "gbk"},
+                {"冬のポラリス", "/roms/ons/polaris", "sjis"},
+                {"沙耶の唄", "/roms/ons/saya", "sjis"},
+            };
+            renderList(cv, font, c, gs, 1, 0, sys);
+            savePPM(cv, out);
+        }
+        return 0;
+    }
+
+#ifndef PREVIEW_ONLY
+    Config cfg = loadConfig();
+    SysInfo sys = querySys();
+
+    /* ---- 手写一遍 DRM 初始化，退出时能把 CRTC 还回去 ---- */
+    int drmFd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    if (drmFd < 0) drmFd = open("/dev/dri/card1", O_RDWR | O_CLOEXEC);
+    if (drmFd < 0) { fprintf(stderr, "no drm device\n"); return 1; }
+    drmSetMaster(drmFd);
+
+    drmModeRes *res = drmModeGetResources(drmFd);
+    drmModeConnector *conn = nullptr;
+    for (int i = 0; res && i < res->count_connectors; ++i) {
+        drmModeConnector *c = drmModeGetConnector(drmFd, res->connectors[i]);
+        if (c && c->connection == DRM_MODE_CONNECTED && c->count_modes > 0) { conn = c; break; }
+        if (c) drmModeFreeConnector(c);
+    }
+    if (!conn) { fprintf(stderr, "no connector\n"); return 1; }
+
+    drmModeEncoder *enc = conn->encoder_id ? drmModeGetEncoder(drmFd, conn->encoder_id) : nullptr;
+    uint32_t crtcId = enc ? enc->crtc_id : (res->count_crtcs > 0 ? res->crtcs[0] : 0);
+    drmModeModeInfo mode = conn->modes[0];
+    drmModeCrtc *saved = drmModeGetCrtc(drmFd, crtcId);
+
+    drm_mode_create_dumb creq{};
+    creq.width = mode.hdisplay;
+    creq.height = mode.vdisplay;
+    creq.bpp = 32;
+    if (drmIoctl(drmFd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0) return 1;
+    uint32_t fbId = 0;
+    drmModeAddFB(drmFd, creq.width, creq.height, 24, 32, creq.pitch, creq.handle, &fbId);
+    drm_mode_map_dumb mreq{};
+    mreq.handle = creq.handle;
+    drmIoctl(drmFd, DRM_IOCTL_MODE_MAP_DUMB, &mreq);
+    uint8_t *fbMap = (uint8_t *)mmap(nullptr, creq.size, PROT_READ | PROT_WRITE,
+                                     MAP_SHARED, drmFd, mreq.offset);
+
+    Canvas cv;
+    auto blit = [&]() {
+        for (int y = 0; y < int(creq.height); ++y) {
+            int sy = y * cv.h / int(creq.height);
+            uint32_t *row = (uint32_t *)(fbMap + size_t(y) * creq.pitch);
+            for (int x = 0; x < int(creq.width); ++x)
+                row[x] = cv.px[size_t(sy) * cv.w + (x * cv.w / int(creq.width))];
+        }
+        drmModeSetCrtc(drmFd, crtcId, fbId, 0, 0, &conn->connector_id, 1, &mode);
+    };
+
+    auto restore = [&]() {
+        if (saved) {
+            drmModeSetCrtc(drmFd, saved->crtc_id, saved->buffer_id, saved->x, saved->y,
+                           &conn->connector_id, 1, &saved->mode);
+        }
+        munmap(fbMap, creq.size);
+        drmModeRmFB(drmFd, fbId);
+        drm_mode_destroy_dumb dreq{creq.handle};
+        drmIoctl(drmFd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+    };
+
+    /* ---- 输入 ---- */
+    std::vector<int> inFds;
+    DIR *d = opendir("/dev/input");
+    if (d) {
+        while (auto *e = readdir(d)) {
+            if (strncmp(e->d_name, "event", 5) != 0) continue;
+            int fd = open((std::string("/dev/input/") + e->d_name).c_str(), O_RDONLY | O_NONBLOCK);
+            if (fd < 0) continue;
+            unsigned long bits[8] = {};
+            if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof bits), bits) < 0) { close(fd); continue; }
+            auto has = [&](int code) {
+                return (bits[code / (8 * sizeof(long))] >> (code % (8 * sizeof(long)))) & 1;
+            };
+            /* 只要带手柄/确认键的设备，别把触摸和电源键也算进来 */
+            if (has(BTN_SOUTH) || has(BTN_EAST) || has(KEY_ENTER)) inFds.push_back(fd);
+            else close(fd);
+        }
+        closedir(d);
+    }
+
+    std::vector<Game> games = scanGames(cfg);
+    size_t sel = 0;
+    int scroll = 0;
+    int page = 0;        // 0 列表, 1 设置
+    int settingSel = 0;
+    bool dirty = true;
+    bool quit = false;
+    bool launch = false;
+
+    while (!quit) {
+        if (dirty) {
+            if (page == 0) renderList(cv, font, cfg, games, sel, scroll, sys);
+            else renderSettings(cv, font, cfg, settingSel);
+            blit();
+            dirty = false;
+        }
+
+        std::vector<pollfd> pfds;
+        for (int fd : inFds) pfds.push_back({fd, POLLIN, 0});
+        if (pfds.empty() || poll(pfds.data(), pfds.size(), 1000) <= 0) continue;
+
+        for (auto &p : pfds) {
+            if (!(p.revents & POLLIN)) continue;
+            input_event ev;
+            while (read(p.fd, &ev, sizeof(ev)) == ssize_t(sizeof(ev))) {
+                if (ev.type != EV_KEY || ev.value != 1) continue;
+                int k = ev.code;
+
+                if (page == 0) {
+                    if (k == BTN_EAST || k == KEY_ESC) { quit = true; }
+                    else if (k == BTN_NORTH || k == KEY_F1 || k == KEY_TAB) { page = 1; dirty = true; }
+                    else if (k == BTN_SOUTH || k == KEY_ENTER) {
+                        if (!games.empty()) launch = true;
+                    } else if (k == KEY_UP || k == BTN_DPAD_UP || k == KEY_LEFT || k == BTN_DPAD_LEFT) {
+                        if (sel > 0) { --sel; if (int(sel) < scroll) scroll = int(sel); dirty = true; }
+                    } else if (k == KEY_DOWN || k == BTN_DPAD_DOWN || k == KEY_RIGHT || k == BTN_DPAD_RIGHT) {
+                        if (sel + 1 < games.size()) {
+                            ++sel;
+                            if (int(sel) >= scroll + kRows) scroll = int(sel) - kRows + 1;
+                            dirty = true;
+                        }
+                    }
+                } else {
+                    if (k == BTN_EAST || k == KEY_ESC) { page = 0; dirty = true; }
+                    else if (k == BTN_SOUTH || k == KEY_ENTER) { saveConfig(cfg); page = 0; dirty = true; }
+                    else if (k == KEY_UP || k == BTN_DPAD_UP) {
+                        settingSel = (settingSel + 3) % 4; dirty = true;
+                    } else if (k == KEY_DOWN || k == BTN_DPAD_DOWN) {
+                        settingSel = (settingSel + 1) % 4; dirty = true;
+                    } else if (k == KEY_LEFT || k == BTN_DPAD_LEFT ||
+                               k == KEY_RIGHT || k == BTN_DPAD_RIGHT) {
+                        bool fwd = (k == KEY_RIGHT || k == BTN_DPAD_RIGHT);
+                        if (settingSel == 0) {
+                            const char *opts[] = {"gbk", "sjis", "utf8"};
+                            int i = 0;
+                            for (int j = 0; j < 3; ++j) if (cfg.enc == opts[j]) i = j;
+                            i = (i + (fwd ? 1 : 2)) % 3;
+                            cfg.enc = opts[i];
+                        } else if (settingSel == 1) {
+                            cfg.stretch = !cfg.stretch;
+                        } else if (settingSel == 2) {
+                            cfg.bottomHud = !cfg.bottomHud;
+                        } else {
+                            const char *roots[] = {"/roms/ons", "/data/ons", "/roms"};
+                            int i = 0;
+                            for (int j = 0; j < 3; ++j) if (cfg.root == roots[j]) i = j;
+                            i = (i + (fwd ? 1 : 2)) % 3;
+                            cfg.root = roots[i];
+                            games = scanGames(cfg);
+                            if (sel >= games.size()) sel = games.empty() ? 0 : games.size() - 1;
+                            scroll = 0;
+                        }
+                        dirty = true;
+                    }
+                }
+            }
+        }
+
+        if (launch && !games.empty()) {
+            launch = false;
+            const Game &g = games[sel];
+
+            Canvas lv;
+            renderLaunching(lv, font, g, cfg);
+            cv = lv;
+            blit();
+
+            /* 交还显示，才让引擎能拿走 DRM */
+            restore();
+            drmDropMaster(drmFd);
+            close(drmFd);
+
+            std::string encArg = "--enc:" + cfg.enc;
+            std::string cmd = "BANANA_STRETCH=" + std::string(cfg.stretch ? "1" : "0") +
+                              " BANANA_BOTTOM_HUD=" + std::string(cfg.bottomHud ? "1" : "0") +
+                              " /data/ons-loader/onsyuri_aarch64_bananaos " + encArg +
+                              " \"" + g.path + "\" >/data/ons-loader/last-run.log 2>&1";
+            int rc = ::system(cmd.c_str());
+            fprintf(stderr, "onsyuri exited with %d\n", WEXITSTATUS(rc));
+
+            /* 回来之后重新拿 DRM 画列表 —— M0 先直接重启自己最简单可靠 */
+            ::system("sync");
+            execv("/proc/self/exe", argv);
+            return 0;
+        }
+    }
+
+    close(drmFd);
+#endif
+    return 0;
+}
