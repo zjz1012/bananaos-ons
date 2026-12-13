@@ -236,7 +236,7 @@ jobs:
           # 库要 arm64 的，从 ports 捞 libfreetype6 解包。
           # 运行时用设备上的 libfreetype.so.6（BananaOS 的 SDL2_TTF 依赖它）。
           BASE=http://ports.ubuntu.com/ubuntu-ports/pool/main/f/freetype
-          FT=libfreetype6_2.11.1+dfsg-1ubuntu0.2_arm64.deb
+          FT=libfreetype6_2.11.1+dfsg-1build1_arm64.deb
           if ! curl -fsSL -o "/tmp/$FT" "$BASE/$FT"; then
             echo "直链不通，从 packages.ubuntu.com 解析"
             FT=$(curl -fsSL "https://packages.ubuntu.com/jammy/arm64/libfreetype6/download" \
@@ -248,9 +248,17 @@ jobs:
           dpkg-deb -x "/tmp/$FT" /tmp/ft-arm64
           ls -la /tmp/ft-arm64/usr/lib/aarch64-linux-gnu/libfreetype*
 
+          # libdrm 的头单独放一个目录：直接 -I/usr/include 会把宿主的 glibc 头
+          # 混进交叉编译，那个坑很难查。
+          rm -rf /tmp/drm-inc && mkdir -p /tmp/drm-inc
+          cp /tmp/drm-arm64/usr/include/xf86drm.h \
+             /tmp/drm-arm64/usr/include/xf86drmMode.h /tmp/drm-inc/
+          cp -a /tmp/drm-arm64/usr/include/libdrm /tmp/drm-inc/
+
           aarch64-linux-gnu-g++ -O2 -std=c++17 -Wall \
             ui/ons-ui.cpp \
-            -I/usr/include/libdrm -I/usr/include/freetype2 \
+            -I/tmp/drm-inc -I/tmp/drm-inc/libdrm \
+            -I/usr/include/freetype2 \
             -L/tmp/drm-arm64/usr/lib/aarch64-linux-gnu \
             -L/tmp/ft-arm64/usr/lib/aarch64-linux-gnu \
             -Wl,-rpath-link,/tmp/drm-arm64/usr/lib/aarch64-linux-gnu \

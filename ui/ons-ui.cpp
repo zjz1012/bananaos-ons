@@ -63,7 +63,26 @@ static constexpr int H = 480;
 
 // 列表可视行数
 static constexpr int kRows = 5;
-static constexpr int kRowH = 58;
+static constexpr int kRowH = 52;
+
+// 布局骨架（外框 24..456）
+//   header  44..102
+//   list    112..372
+//   status  378
+//   buttons 400..440
+static constexpr int kListY = 112;
+static constexpr int kListH = kRows * kRowH;   // 260
+static constexpr int kStatusY = 378;
+static constexpr int kBtnY = 400;
+static constexpr int kBtnH = 40;
+
+/* 字号只允许 12 的倍数：Fusion Pixel 是 12px 设计的像素字体，
+ * 12/24/36 是整数倍放大，锐利；14/15/17/18 这类会糊。 */
+namespace fs {
+constexpr int small = 12;
+constexpr int big = 24;
+constexpr int huge = 36;
+} // namespace fs
 
 // ---------------------------------------------------------------- Canvas
 struct Canvas {
@@ -128,6 +147,19 @@ struct Canvas {
     void pill(int x, int y, int rw, int rh, uint32_t fill, uint32_t line) {
         fillRoundRect(x, y, rw, rh, rh / 2, fill);
         if (line) strokeRoundRect(x, y, rw, rh, rh / 2, 1, line);
+    }
+
+    /* 手绘三角：像素字体里没有 ‹ › 这类字形，画出来更稳。
+     * dir: 0 左 1 右 */
+    void triangle(int x, int y, int size, int dir, uint32_t col) {
+        int half = size / 2;
+        for (int j = 0; j < size; ++j) {
+            int dist = (j < half) ? j : size - 1 - j;
+            int len = half - dist;          /* 中间最宽，两端收窄 */
+            if (len <= 0) len = 1;
+            if (dir == 0) fillRect(x + half - len, y + j, len, 1, col);
+            else fillRect(x + half, y + j, len, 1, col);
+        }
     }
 
     /* 背景那层 16px 网格 */
@@ -348,10 +380,10 @@ static void header(Canvas &cv, Font &f, const std::string &title, const std::str
                    uint32_t accent = color::gold) {
     cv.fillRoundRect(44, 44, 552, 58, 10, color::panelDeep);
     cv.strokeRoundRect(44, 44, 552, 58, 10, 2, color::borderSoft);
-    /* 左边一条强调色 */
-    cv.fillRoundRect(44, 52, 4, 42, 2, accent);
-    f.draw(cv, title, 64, 54, 24, accent);
-    f.draw(cv, sub, 580, 66, 14, color::textDim, 2);
+    /* 左边一条强调色，垂直居中 */
+    cv.fillRoundRect(44, 50, 4, 46, 2, accent);
+    f.draw(cv, title, 64, 61, fs::big, accent);
+    f.draw(cv, sub, 580, 67, fs::small, color::textDim, 2);
 }
 
 /* 主界面：游戏列表 */
@@ -360,60 +392,56 @@ static void renderList(Canvas &cv, Font &f, const Config &c, const std::vector<G
     frame(cv);
     header(cv, f, "ONScripter", "BananaOS 双屏版");
 
-    int listY = 116;
-    int listH = kRows * kRowH;
+    cv.fillRoundRect(44, kListY, 552, kListH, 12, color::panelDeep);
+    cv.strokeRoundRect(44, kListY, 552, kListH, 12, 2, color::borderSoft);
 
     if (games.empty()) {
-        cv.fillRoundRect(44, listY, 552, listH, 12, color::panelDeep);
-        cv.strokeRoundRect(44, listY, 552, listH, 12, 2, color::borderSoft);
-        f.draw(cv, "没找到游戏", 320, listY + 96, 28, color::textMute, 1);
-        f.draw(cv, "把 ONS 游戏目录放进下面这个位置：", 320, listY + 148, 15, color::textDim, 1);
-        f.draw(cv, c.root, 320, listY + 178, 18, color::cyan, 1);
-        f.draw(cv, "每个游戏一个文件夹，里面要有 nscript.dat / arc.nsa", 320, listY + 214, 14, color::textMute, 1);
+        f.draw(cv, "没找到游戏", 320, kListY + 78, fs::huge, color::textMute, 1);
+        f.draw(cv, "把 ONS 游戏目录放到这里：", 320, kListY + 138, fs::small, color::textDim, 1);
+        f.draw(cv, c.root, 320, kListY + 158, fs::big, color::cyan, 1);
+        f.draw(cv, "一个游戏一个文件夹，里面要有 nscript.dat 或 arc.nsa",
+               320, kListY + 196, fs::small, color::textMute, 1);
     } else {
-        cv.fillRoundRect(44, listY, 552, listH, 12, color::panelDeep);
-        cv.strokeRoundRect(44, listY, 552, listH, 12, 2, color::borderSoft);
-
         for (int row = 0; row < kRows; ++row) {
             int idx = scroll + row;
             if (idx >= int(games.size())) break;
-            int y = listY + 6 + row * kRowH;
+            int y = kListY + 4 + row * kRowH;
             bool on = (size_t(idx) == sel);
             const Game &g = games[size_t(idx)];
+            const int itemH = kRowH - 4;
 
             if (on) {
-                cv.fillRoundRect(54, y, 532, kRowH - 6, 8, 0x2C3350);
-                cv.strokeRoundRect(54, y, 532, kRowH - 6, 8, 2, color::gold);
-                cv.fillRoundRect(54, y + 6, 4, kRowH - 18, 2, color::gold);
+                cv.fillRoundRect(54, y, 532, itemH, 8, 0x2C3350);
+                cv.strokeRoundRect(54, y, 532, itemH, 8, 2, color::gold);
+                cv.fillRoundRect(54, y + 6, 4, itemH - 12, 2, color::gold);
             }
 
             /* 序号方块 */
-            cv.fillRoundRect(70, y + 10, 30, 30, 7,
+            cv.fillRoundRect(68, y + 9, 30, 30, 7,
                              on ? color::gold : color::panel, on ? 255 : 200);
             char num[8];
             std::snprintf(num, sizeof num, "%02d", idx + 1);
-            f.draw(cv, num, 85, y + 15, 16, on ? color::ink : color::textMute, 1);
+            f.draw(cv, num, 83, y + 16, fs::small, on ? color::ink : color::textMute, 1);
 
-            /* 名字 */
-            int nameX = 112, nameMaxW = 340;
-            f.draw(cv, f.elide(g.name, 20, nameMaxW), nameX, y + 3, 20,
+            /* 名字 + 路径（名字 24px，路径 12px，正好 1:2） */
+            const int nameX = 112;
+            f.draw(cv, f.elide(g.name, fs::big, 330), nameX, y + 1, fs::big,
                    on ? color::textHi : color::text);
+            f.draw(cv, f.elide(g.path, fs::small, 400), nameX, y + 28, fs::small,
+                   color::textMute);
 
-            /* 编码标签 */
+            /* 编码 pill */
             const char *enc = g.hasEnc ? g.enc.c_str() : c.enc.c_str();
-            int ew = f.measure(enc, 13) + 18;
+            int ew = f.measure(enc, fs::small) + 18;
             uint32_t ec = (std::string(enc) == "gbk") ? color::magenta
                         : (std::string(enc) == "sjis") ? color::cyan : color::green;
-            cv.pill(516 - ew, y + 8, ew, 22, 0x2A2F45, ec);
-            f.draw(cv, enc, 516 - ew / 2, y + 12, 13, ec, 1);
-
-            /* 路径提示行 */
-            f.draw(cv, f.elide(g.path, 12, 400), nameX, y + 30, 12, color::textMute);
+            cv.pill(570 - ew, y + 13, ew, 22, 0x2A2F45, ec);
+            f.draw(cv, enc, 570 - ew / 2, y + 18, fs::small, ec, 1);
         }
 
         /* 滚动条 */
         if (int(games.size()) > kRows) {
-            int trackX = 588, trackY = listY + 8, trackH = listH - 16;
+            int trackX = 588, trackY = kListY + 8, trackH = kListH - 16;
             cv.fillRoundRect(trackX, trackY, 3, trackH, 2, color::borderSoft);
             int thumbH = std::max(24, trackH * kRows / int(games.size()));
             int thumbY = trackY + (trackH - thumbH) * scroll /
@@ -422,22 +450,26 @@ static void renderList(Canvas &cv, Font &f, const Config &c, const std::vector<G
         }
     }
 
-    /* 底部状态行 */
-    int sy = 388;
-    f.draw(cv, "系统 " + sys.version, 48, sy, 13,
+    /* 状态行 */
+    f.draw(cv, "系统 " + sys.version, 48, kStatusY, fs::small,
            sys.compatible ? color::textMute : color::red);
     char cnt[64];
     std::snprintf(cnt, sizeof cnt, "%d 个游戏", int(games.size()));
-    f.draw(cv, cnt, 200, sy, 13, color::textMute);
+    f.draw(cv, cnt, 180, kStatusY, fs::small, color::textMute);
+    f.draw(cv, "B 退出", 580, kStatusY, fs::small, color::textMute, 2);
 
-    /* 按钮 */
-    cv.fillRoundRect(44, 412, 264, 32, 8, games.empty() ? color::panel : color::gold);
-    f.draw(cv, "[A]  启动游戏", 176, 418, 17,
+    /* 三个按钮，各占一段，别挤在一起 */
+    cv.fillRoundRect(44, kBtnY, 172, kBtnH, 8, games.empty() ? color::panel : color::gold);
+    f.draw(cv, "[A] 启动", 130, kBtnY + 9, fs::big,
            games.empty() ? color::textMute : color::ink, 1);
 
-    cv.fillRoundRect(332, 412, 264, 32, 8, color::panel);
-    cv.strokeRoundRect(332, 412, 264, 32, 8, 2, color::blue);
-    f.draw(cv, "[X]  设置      [B]  退出", 464, 418, 16, color::textHi, 1);
+    cv.fillRoundRect(224, kBtnY, 172, kBtnH, 8, color::panel);
+    cv.strokeRoundRect(224, kBtnY, 172, kBtnH, 8, 2, color::blue);
+    f.draw(cv, "[X] 设置", 310, kBtnY + 9, fs::big, color::textHi, 1);
+
+    cv.fillRoundRect(404, kBtnY, 192, kBtnH, 8, color::panel);
+    cv.strokeRoundRect(404, kBtnY, 192, kBtnH, 8, 2, color::borderSoft);
+    f.draw(cv, "[B] 退出", 500, kBtnY + 9, fs::big, color::textDim, 1);
 }
 
 /* 设置页 */
@@ -449,35 +481,36 @@ static void renderSettings(Canvas &cv, Font &f, const Config &c, int sel) {
     std::vector<Row> rows = {
         {"文本编码", c.enc, "中文汉化包一般是 GBK"},
         {"画面比例", c.stretch ? "拉伸铺满" : "等比居中", "拉伸会让 4:3 的画面变形"},
-        {"下屏面板", c.bottomHud ? "显示" : "关闭", "显示存档/回顾信息（M1 接入）"},
+        {"下屏面板", c.bottomHud ? "显示" : "关闭", "存档 / 回顾信息（M1 接入）"},
         {"游戏目录", c.root, "扫这里的一级子目录"},
     };
 
-    int y0 = 118;
+    const int y0 = kListY;
+    const int rowH = 60;
     for (int i = 0; i < int(rows.size()); ++i) {
-        int y = y0 + i * 66;
+        int y = y0 + i * rowH;
         bool on = (i == sel);
-        cv.fillRoundRect(44, y, 552, 56, 10, on ? 0x2C3350 : color::panelDeep);
-        cv.strokeRoundRect(44, y, 552, 56, 10, on ? 2 : 1,
+        cv.fillRoundRect(44, y, 552, rowH - 4, 10, on ? 0x2C3350 : color::panelDeep);
+        cv.strokeRoundRect(44, y, 552, rowH - 4, 10, on ? 2 : 1,
                            on ? color::blue : color::borderSoft);
-        if (on) cv.fillRoundRect(44, y + 8, 4, 40, 2, color::blue);
+        if (on) cv.fillRoundRect(44, y + 6, 4, rowH - 16, 2, color::blue);
 
-        f.draw(cv, rows[i].label, 68, y + 8, 18, on ? color::textHi : color::text);
-        f.draw(cv, rows[i].hint, 68, y + 32, 12, color::textMute);
+        f.draw(cv, rows[i].label, 68, y + 4, fs::big, on ? color::textHi : color::text);
+        f.draw(cv, rows[i].hint, 68, y + 32, fs::small, color::textMute);
 
-        /* 值 + 左右箭头 */
-        int vx = 480;
-        f.draw(cv, rows[i].value, vx, y + 14, 16, color::gold, 2);
+        /* 值居中在右侧那块，两侧各一个手绘三角 */
+        f.draw(cv, rows[i].value, 490, y + 4, fs::big, color::gold, 1);
         if (on) {
-            f.draw(cv, "‹", 396, y + 12, 20, color::blue);
-            f.draw(cv, "›", 500, y + 12, 20, color::blue);
+            cv.triangle(408, y + 12, 14, 0, color::blue);
+            cv.triangle(558, y + 12, 14, 1, color::blue);
         }
     }
 
-    f.draw(cv, "方向键选择，左右改值，A 保存并返回", 320, 392, 13, color::textMute, 1);
+    f.draw(cv, "方向键选择  ·  左右改值  ·  A 保存返回", 320, kStatusY, fs::small,
+           color::textMute, 1);
 
-    cv.fillRoundRect(44, 412, 552, 32, 8, color::blue);
-    f.draw(cv, "[A]  保存并返回        [B]  放弃", 320, 418, 17, color::ink, 1);
+    cv.fillRoundRect(44, kBtnY, 552, kBtnH, 8, color::blue);
+    f.draw(cv, "[A] 保存并返回      [B] 放弃", 320, kBtnY + 9, fs::big, color::ink, 1);
 }
 
 /* 启动转场 */
@@ -486,20 +519,20 @@ static void renderLaunching(Canvas &cv, Font &f, const Game &g, const Config &c)
     cv.fillRoundRect(24, 24, 592, 432, 14, color::panel, 240);
     cv.strokeRoundRect(24, 24, 592, 432, 14, 2, color::gold);
 
-    f.draw(cv, "正在启动", 320, 140, 20, color::textDim, 1);
-    /* 只对名字做截断，路径单独一行 */
-    f.draw(cv, f.elide(g.name, 28, 480), 320, 176, 28, color::gold, 1);
-    f.draw(cv, f.elide(g.path, 14, 480), 320, 226, 14, color::textMute, 1);
+    f.draw(cv, "正在启动", 320, 128, fs::small, color::textDim, 1);
+    f.draw(cv, f.elide(g.name, fs::huge, 520), 320, 152, fs::huge, color::gold, 1);
+    f.draw(cv, f.elide(g.path, fs::small, 520), 320, 206, fs::small, color::textMute, 1);
 
-    /* 进度条（装饰，引擎起来后画面就接管了） */
-    int bw = 420, bx = 110, by = 272;
+    /* 装饰性进度条：引擎起来后画面就被它接管了，这里只是别让屏幕空着 */
+    int bw = 420, bx = 110, by = 250;
     cv.fillRoundRect(bx, by, bw, 10, 5, color::panelDeep);
     cv.strokeRoundRect(bx, by, bw, 10, 5, 1, color::borderSoft);
     cv.fillRoundRect(bx, by, bw * 2 / 3, 10, 5, color::gold);
 
-    f.draw(cv, "编码 " + std::string(c.enc) + "   画面 " +
-           (c.stretch ? "拉伸" : "等比"), 320, 306, 14, color::textDim, 1);
-    f.draw(cv, "首次进入大游戏可能要几秒，别按 B", 320, 344, 13, color::textMute, 1);
+    f.draw(cv, "编码 " + std::string(c.enc) + "    画面 " +
+           (c.stretch ? std::string("拉伸") : std::string("等比")),
+           320, 286, fs::big, color::textDim, 1);
+    f.draw(cv, "首次进入大游戏可能要几秒", 320, 328, fs::small, color::textMute, 1);
 }
 
 // ---------------------------------------------------------------- 输出
