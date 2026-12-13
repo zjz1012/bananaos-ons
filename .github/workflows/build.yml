@@ -112,8 +112,10 @@ jobs:
       - name: 冒烟跑（无 DRM 环境，验证补丁被调用且不崩）
         run: |
           mkdir -p smoke && cd smoke
-          # 最小 ONS 剧本：只 wait 然后 end，不依赖任何素材
-          printf '*define\ngame\n*start\nwait 200\nend\n' > nscript.dat
+          # 最小 ONS 剧本：只 wait 然后 end，不依赖任何素材。
+          # 必须叫 0.txt —— nscript.dat 是加密格式（encrypt_mode=1），
+          # 明文写进去会被当密文解，报 Label "define" is not found 然后 exit 255。
+          printf '*define\ngame\n*start\nwait 200\nend\n' > 0.txt
           set +e
           timeout 20 env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
             ../upstream/build/onsyuri > out.log 2>&1
@@ -147,8 +149,31 @@ jobs:
           fi
           grep -q 'bananaons: open /dev/dri/card0' out.log \
             && echo "OK: 无 DRM 环境下后端优雅退出"
+          if [ "$code" != "0" ]; then
+            echo "FAIL: 默认编码退出码 $code（剧本没跑通，冒烟就失去意义）"; exit 1
+          fi
           test -x ../upstream/build/onsyuri || { echo "FAIL: 没产物"; exit 1; }
           echo "SMOKE-OK"
+
+      - name: 反证（确认本机编译器默认 FORTIFY 会抓住这类越界）
+        run: |
+          # 只有这条成立，上面 --enc:gbk 的用例才真的有防护力；
+          # 否则它只是「恰好没崩」。设备上确认是 SIGABRT，所以这里必须能红。
+          cat > /tmp/chk.cpp <<'EOF'
+          #include <cstring>
+          static char num_str[24];
+          int main() { std::strcpy(num_str, "０１２３４５６７８９"); return 0; }
+          EOF
+          g++ -O2 /tmp/chk.cpp -o /tmp/chk
+          set +e
+          /tmp/chk >/dev/null 2>&1
+          rc=$?
+          set -e
+          if [ "$rc" = "0" ]; then
+            echo "WARN: 本机编译器没有默认 FORTIFY，GBK 用例防护力有限"
+          else
+            echo "OK: FORTIFY 生效（同样写法本机 exit=$rc / SIGABRT）—— GBK 用例能抓回归"
+          fi
 
       - name: 存日志
         if: always()
