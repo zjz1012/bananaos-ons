@@ -645,10 +645,13 @@ jobs:
           #   `unzip -Z` 打出来是乱码，上一版就是拿乱码去 grep，结果只匹配到
           #   两个 ASCII 名字，把一条本来正确的包判成红。
           #   改成直接查暂存区文件的 mode —— zip 存的就是这个 mode。
+          #   注意上面 `cd /tmp/stage` 已经把工作目录换走了，仓库里那几个得用绝对路径。
           for f in "/tmp/stage/ons/ONS模拟器.sh" "/tmp/stage/ons/ONS自检.sh" \
                    "/tmp/stage/ons/ONS直跑.sh" \
                    "/tmp/stage/ons/ons-ui" "/tmp/stage/ons/onsyuri" \
-                   "ports/ONS模拟器.sh" "ports/ONS自检.sh" "ports/ONS直跑.sh"; do
+                   "$GITHUB_WORKSPACE/ports/ONS模拟器.sh" \
+                   "$GITHUB_WORKSPACE/ports/ONS自检.sh" \
+                   "$GITHUB_WORKSPACE/ports/ONS直跑.sh"; do
             test -x "$f" || { echo "FAIL: $f 没有执行位（解到卡上点不动）"; exit 1; }
           done
           echo "OK: 8 个入口都是可执行位"
