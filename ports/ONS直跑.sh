@@ -36,7 +36,27 @@ try_root /roms/ports/ons
 try_root /data/roms/ports/ons
 try_root "$SCRIPT_DIR"
 [ -z "$ONS_ROOT" ] && try_root /roms/ons
-if [ -z "$ONS_ROOT" ]; then log "MISSING: 找不到 onsyuri"; exit 1; fi
+# 老位置都空 → 直接搜。这台机器 /roms 和 /data/roms 不一定指同一个地方，
+# 上一篇"猜路径"猜错一次就白上机一轮，所以宁可多搜几层。
+if [ -z "$ONS_ROOT" ]; then
+    log "固定位置都没有 onsyuri，开始搜（脚本目录 $SCRIPT_DIR，pwd $(pwd)）"
+    for base in /roms /data /tmp /mnt; do
+        [ -d "$base" ] || continue
+        for f in $(find "$base" -maxdepth 5 -name onsyuri -type f 2>/dev/null | head -n 5); do
+            log "  找到：$f"
+            [ -z "$ONS_ROOT" ] && ONS_ROOT=$(dirname "$f")
+        done
+    done
+fi
+if [ -z "$ONS_ROOT" ]; then
+    log "MISSING: 找不到 onsyuri"
+    for d in /roms /roms/ports /data /data/ons /data/roms /data/roms/ports; do
+        [ -d "$d" ] || { log "  [$d] 不存在"; continue; }
+        log "  [$d]"
+        { ls -l "$d" 2>&1 | head -10; } | while read -r l; do log "    $l"; done
+    done
+    exit 1
+fi
 ENGINE="$ONS_ROOT/onsyuri"
 chmod +x "$ENGINE" 2>/dev/null
 log "ONS_ROOT=$ONS_ROOT"
@@ -44,20 +64,24 @@ log "ONS_ROOT=$ONS_ROOT"
 # ---------------------------------------------------------------- 挑游戏
 GAME=""
 [ -n "$1" ] && [ -d "$1" ] && GAME="$1"
-if [ -z "$GAME" ] && [ -f /roms/ons/direct-game.txt ]; then
-    N=$(head -n 1 /roms/ons/direct-game.txt 2>/dev/null | tr -d '\r\n')
-    [ -d "/roms/ons/$N" ] && GAME="/roms/ons/$N"
-fi
-if [ -z "$GAME" ]; then
-    N=0
-    for d in /roms/ons/*; do
-        [ -d "$d" ] || continue
-        case "$d" in */selftest) continue ;; esac
-        N=$((N + 1))
-        [ -z "$GAME" ] && GAME="$d"
-        log "  候选：$d"
+for c in /roms/ons/direct-game.txt /data/roms/ons/direct-game.txt "$ONS_ROOT/direct-game.txt"; do
+    [ -z "$GAME" ] && [ -f "$c" ] || continue
+    N=$(head -n 1 "$c" 2>/dev/null | tr -d '\r\n')
+    for d in "/roms/ons/$N" "/data/roms/ons/$N"; do
+        [ -d "$d" ] && GAME="$d"
     done
-    log "  候选数=$N（没指定时用第一个）"
+done
+if [ -z "$GAME" ]; then
+    # 别猜目录名：直接找剧本标记文件，找到哪个就是哪个
+    for base in /roms /data; do
+        [ -d "$base" ] || continue
+        for m in $(find "$base" -maxdepth 4 \( -name nscript.dat -o -name 0.txt \) -type f 2>/dev/null | head -n 20); do
+            d=$(dirname "$m")
+            case "$d" in */selftest) continue ;; esac
+            log "  候选：$d（$m）"
+            [ -z "$GAME" ] && GAME="$d"
+        done
+    done
 fi
 if [ -z "$GAME" ]; then log "MISSING: /roms/ons 下没有游戏目录"; exit 1; fi
 

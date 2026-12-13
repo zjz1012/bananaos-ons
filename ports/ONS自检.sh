@@ -31,9 +31,25 @@ try_root /roms/ports/ons
 try_root /data/roms/ports/ons
 try_root "$SCRIPT_DIR"
 [ -z "$ONS_ROOT" ] && try_root /roms/ons
+if [ -z "$ONS_ROOT" ]; then
+    # 这台机器 /roms 和 /data/roms 不一定是同一处，猜错就白上机一轮 → 直接搜
+    log "固定位置都没有 onsyuri（脚本目录 $SCRIPT_DIR，pwd $(pwd)），开始搜"
+    for base in /roms /data /tmp /mnt; do
+        [ -d "$base" ] || continue
+        for f in $(find "$base" -maxdepth 5 -name onsyuri -type f 2>/dev/null | head -n 5); do
+            log "  找到：$f"
+            [ -z "$ONS_ROOT" ] && ONS_ROOT=$(dirname "$f")
+        done
+    done
+fi
 
 if [ -z "$ONS_ROOT" ]; then
     log "MISSING: 找不到 onsyuri（和 ONS模拟器.sh 放在一起即可）"
+    for d in /roms /roms/ports /data /data/ons /data/roms /data/roms/ports; do
+        [ -d "$d" ] || { log "  [$d] 不存在"; continue; }
+        log "  [$d]"
+        { ls -l "$d" 2>&1 | head -10; } | while read -r l; do log "    $l"; done
+    done
     exit 1
 fi
 ENGINE="$ONS_ROOT/onsyuri"
@@ -77,9 +93,15 @@ log "  试验 A exit=$arc"
 # ---------------------------------------------------------------- 试验 B
 # 真实游戏，同样不过 UI。跑 12 秒就收，看它有没有画面。
 GAME=""
-for d in /roms/ons/* /data/roms/ons/*; do
-    [ -d "$d" ] || continue
-    if [ -f "$d/0.txt" ] || [ -f "$d/nscript.dat" ] || [ -f "$d/00.txt" ]; then GAME="$d"; break; fi
+for base in /roms /data; do
+    [ -d "$base" ] || continue
+    for m in $(find "$base" -maxdepth 4 \( -name nscript.dat -o -name 0.txt -o -name 00.txt \) \
+               -type f 2>/dev/null | head -n 20); do
+        d=$(dirname "$m")
+        case "$d" in */selftest) continue ;; esac
+        [ -z "$GAME" ] && GAME="$d"
+        log "  候选：$d（$m）"
+    done
 done
 if [ -n "$GAME" ]; then
     log "--- 试验 B：引擎独占屏幕直接跑游戏 $GAME（12 秒后自动收）---"
