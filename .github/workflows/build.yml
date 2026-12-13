@@ -6,6 +6,11 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      local_engine:
+        description: '自己交叉编译引擎（默认关：改用上游官方 arm64 发布版）'
+        type: boolean
+        default: false
 
 env:
   ONSYURI_TAG: v0.7.7beta
@@ -269,6 +274,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # ★ 默认路径：复用上游官方发布版，不自己编。
+      #   同一个中文 GBK 剧本，官方 x64 exit=0 且无越界，我们自己编的会 SIGABRT；
+      #   差别只在编译环境（Ubuntu 的 FORTIFY 把上游一个历史越界变成了 abort），
+      #   不在引擎逻辑。既然有现成的 arm64 预编译，就没有理由自己维护一份 fork。
+      #   需要双屏后端时才用 workflow_dispatch 勾 local_engine 走源码路线。
+      - name: 取官方引擎（复用）
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.local_engine }}
+        run: |
+          mkdir -p dist
+          curl -fsSL -o dist/onsyuri_aarch64_bananaos \
+            "https://github.com/YuriSizuku/OnscripterYuri/releases/download/$ONSYURI_TAG/onsyuri_${ONSYURI_TAG}_arm64_linux"
+          chmod +x dist/onsyuri_aarch64_bananaos
+          ls -lh dist/onsyuri_aarch64_bananaos
+          file dist/onsyuri_aarch64_bananaos
+          readelf -d dist/onsyuri_aarch64_bananaos | grep NEEDED
+
       - name: 取上游源码
         run: git clone --depth 1 --branch "$ONSYURI_TAG" "$ONSYURI_REPO" upstream
 
@@ -452,7 +473,11 @@ jobs:
       - name: 命名 + 上传
         run: |
           mkdir -p dist
-          cp upstream/build_a64/onsyuri dist/onsyuri_aarch64_bananaos
+          # 默认用官方引擎（上一步已取）；只有勾了 local_engine 才换成自编的
+          if [ "${{ inputs.local_engine }}" = "true" ]; then
+            cp upstream/build_a64/onsyuri dist/onsyuri_aarch64_bananaos
+          fi
+          test -x dist/onsyuri_aarch64_bananaos || { echo "FAIL: 没有引擎可用"; exit 1; }
           cp /tmp/ons-ui dist/ons-ui
           # onsyuri 不再 strip：真机回传的调用栈以前只有 +0x...（符号表被抹了），
           # 一轮上机只能换来一串偏移。保留 .symtab + -rdynamic 的 .dynsym，

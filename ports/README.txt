@@ -1,4 +1,4 @@
-BananaOS ONScripter 双屏版
+BananaOS ONScripter 版
 ==========================
 
 安装（免刷机）
@@ -24,16 +24,22 @@ BananaOS ONScripter 双屏版
 
 文件（少一个都可能闪退）
   ons-ui         像素风启动器（界面）
-  onsyuri        ONScripter 引擎（双屏输出）
+  onsyuri        ONScripter 引擎（官方 v0.7.7beta arm64 预编译，未改动）
   assets/        像素字体，界面文字全靠它，必须有
   save/          存档目录（引擎写的）
   ONS模拟器.sh    Ports 入口
   README.txt     本文件
 
 依赖
-  引擎是静态链接的，只要 libdrm
-  启动器要 libfreetype（libstdc++/libgcc 已静态链进二进制，不再依赖设备版本）
+  引擎只依赖 libc / libm / ld-linux（SDL2 全家桶都静态编在里面了），
+  要求 GLIBC ≤ 2.32，设备是 2.34，够用
+  启动器要 libdrm + libfreetype（libstdc++/libgcc 已静态链进二进制）
   系统里都有，不用额外装
+
+为什么用官方版
+  自己从源码编出来的版本，在 Ubuntu 的 FORTIFY 下会撞上游一个历史越界，
+  一进游戏就 abort；官方发布版是 GCC 11 编的，同一份中文剧本跑得很干净。
+  所以引擎用官方预先编好的，我们只在外面加启动器和目录修正。
 
 日志（闪退先看这个）
   roms/ons-launch.log     入口脚本日志：找到的目录、退出码、两个子日志都会抄进来
@@ -46,5 +52,6 @@ BananaOS ONScripter 双屏版
   和一段函数名，直接把那段发我就能定位，不用再猜。
 
 已知限制（M0）
-  下屏在游戏运行时还是静态面板，存档/回顾信息要 M1 才接
-  上屏按等比居中显示，16:9 的游戏在 4:3 屏上会上下留黑边（设置里可改拉伸）
+  游戏画面走 SDL2 的 kmsdrm，只驱动一块屏 —— 双屏输出要另编一版带
+  BananaOS 后端的引擎（源码在本仓库 src/display_banana.cpp，等 M1 再接）
+  上屏按等比居中显示，16:9 的游戏在 4:3 屏上会上下留黑边
