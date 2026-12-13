@@ -100,7 +100,7 @@ static constexpr long long kLongPressMs = 800;
 
 /* 二进制自己报版本。更新外挂时"文件存在"不等于"文件是新的"，
  * 屏幕和日志里能读到版本号，才不用在 PC 上猜时间戳。 */
-static constexpr const char *kUiVersion = "ons-ui 2026-12-13.10";
+static constexpr const char *kUiVersion = "ons-ui 2026-12-13.12";
 
 /* 字号只允许 12 的倍数：Fusion Pixel 是 12px 设计的像素字体，
  * 12/24/36 是整数倍放大，锐利；14/15/17/18 这类会糊。 */
@@ -1293,54 +1293,91 @@ int main(int argc, char **argv) {
 
             std::string encArg = "--enc:" + (g.hasEnc ? g.enc : cfg.enc);
             const std::string engine = dataPath("onsyuri");
-            /* 一定要先 cd 进游戏目录：ONS 是拿 cwd 去开 0.txt / nscript.dat /
-             * arc.nsa 的，cwd 还在 roms/ports 时引擎第一件事就是打不开脚本，
-             * 立刻退出 —— 表现出来就是「进游戏闪退」。
-             *
-             * 原来用 system()，它会把我们整个阻塞住：引擎要是挂在那儿既不
-             * 显示也不退出，外面一条日志都看不到。改成 fork + 轮询，引擎每
-             * 吐一行就抄一行，卡住时也知道它停在哪一句。 */
+            /* 一定要先 cd 进游戏目录：ONS 会往 cwd 写存档；
+             * 但游戏目录本身必须用 --root 传 —— onsyuri 不认裸目录参数，
+             * 上一版传了位置参数，它直接打 Usage 然后退出 0，看起来就是
+             * 「进游戏闪退」。参数组合用几组常见写法各试一次，谁不打印
+             * Usage 就用谁，省得再来回猜。 */
             const std::string runLog = dataPath("last-run.log");
-            LOGF("执行：cd \"%s\" && \"%s\" %s \"%s\"\n",
-                 g.path.c_str(), engine.c_str(), encArg.c_str(), g.path.c_str());
-            fflush(nullptr);
+            struct Attempt { std::vector<std::string> args; std::string desc; };
+            std::vector<Attempt> attempts = {
+                {{encArg, "--root", g.path}, encArg + " --root \"" + g.path + "\""},
+                {{"--root", g.path, encArg}, "--root \"" + g.path + "\" " + encArg},
+                {{"--root", g.path}, "--root \"" + g.path + "\""},
+            };
 
-            pid_t pid = fork();
-            if (pid == 0) {
-                if (chdir(g.path.c_str()) != 0) _exit(97);
-                setenv("BANANA_STRETCH", cfg.stretch ? "1" : "0", 1);
-                setenv("BANANA_BOTTOM_HUD", cfg.bottomHud ? "1" : "0", 1);
-                int fd = open(runLog.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-                if (fd >= 0) {
-                    dup2(fd, STDOUT_FILENO);
-                    dup2(fd, STDERR_FILENO);
-                    if (fd > 2) close(fd);
-                }
-                execl(engine.c_str(), engine.c_str(), encArg.c_str(),
-                      g.path.c_str(), (char *)nullptr);
-                _exit(127);
-            }
+            auto readAll = [&]() {
+                std::ifstream ef(runLog.c_str(), std::ios::binary);
+                return std::string((std::istreambuf_iterator<char>(ef)),
+                                    std::istreambuf_iterator<char>());
+            };
 
             int status = 0;
-            if (pid < 0) {
-                LOGF("FATAL: fork 失败: %s\n", strerror(errno));
-            } else {
-                long long off = 0;
-                int printed = 0;
-                while (true) {
+            pid_t pid = -1;
+            bool running = false;
+            long long off = 0;
+            int printed = 0;
+
+            for (size_t ai = 0; ai < attempts.size() && pid < 0; ++ai) {
+                LOGF("执行（参数组 %d）：%s\n", int(ai + 1),
+                     attempts[ai].desc.c_str());
+                std::vector<std::string> argv_ = {engine};
+                for (auto &x : attempts[ai].args) argv_.push_back(x);
+                std::vector<char *> cp;
+                for (auto &x : argv_) cp.push_back(const_cast<char *>(x.c_str()));
+                cp.push_back(nullptr);
+
+                pid_t c = fork();
+                if (c == 0) {
+                    if (chdir(g.path.c_str()) != 0) _exit(97);
+                    setenv("BANANA_STRETCH", cfg.stretch ? "1" : "0", 1);
+                    setenv("BANANA_BOTTOM_HUD", cfg.bottomHud ? "1" : "0", 1);
+                    int fd = open(runLog.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                    if (fd >= 0) {
+                        dup2(fd, STDOUT_FILENO);
+                        dup2(fd, STDERR_FILENO);
+                        if (fd > 2) close(fd);
+                    }
+                    execv(engine.c_str(), cp.data());
+                    _exit(127);
+                }
+                if (c < 0) {
+                    LOGF("FATAL: fork 失败: %s\n", strerror(errno));
+                    break;
+                }
+
+                /* 给它 1.2 秒：只有「立刻退出且打印了 Usage」才算参数被拒，
+                 * 否决就不能误杀真正跑起来的引擎。 */
+                bool exited = false;
+                for (int t = 0; t < 40; ++t) {
+                    if (waitpid(c, &status, WNOHANG) == c) { exited = true; break; }
+                    usleep(30000);
+                }
+                if (exited && readAll().find("Usage:") != std::string::npos) {
+                    LOGF("  这组参数被拒（引擎打印了 Usage），换下一组\n");
+                    continue;
+                }
+                pid = c;
+                running = !exited;
+            }
+
+            if (pid > 0) {
+                while (running) {
                     pid_t w = waitpid(pid, &status, WNOHANG);
                     if (w == pid || w < 0) break;
-                    /* 把引擎新写的行实时抄过来（上限防刷屏） */
-                    std::ifstream ef(runLog.c_str(), std::ios::binary);
-                    if (ef && printed < 400) {
-                        ef.seekg(off);
-                        std::string line;
-                        while (std::getline(ef, line) && printed < 400) {
-                            LOGF("  [引擎] %s\n", line.c_str());
-                            ++printed;
+                    /* 引擎每吐一行就抄一行：卡在启动画面上也知道它停在哪 */
+                    if (printed < 400) {
+                        std::ifstream ef(runLog.c_str(), std::ios::binary);
+                        if (ef) {
+                            ef.seekg(off);
+                            std::string line;
+                            while (std::getline(ef, line) && printed < 400) {
+                                LOGF("  [引擎] %s\n", line.c_str());
+                                ++printed;
+                            }
+                            std::streamoff pos = ef.tellg();
+                            if (pos > 0) off = (long long)pos;
                         }
-                        std::streamoff pos = ef.tellg();
-                        if (pos > 0) off = (long long)pos;
                     }
                     usleep(300000);
                 }
@@ -1348,8 +1385,10 @@ int main(int argc, char **argv) {
                     LOGF("onsyuri 退出码 %d\n", WEXITSTATUS(status));
                 else if (WIFSIGNALED(status))
                     LOGF("onsyuri 被信号 %d 杀掉\n", WTERMSIG(status));
-                /* 一行都没吐出来（比如 exec 就失败）才补抄一遍，避免重复刷屏 */
                 if (printed == 0) dumpTail(runLog, 60);
+            } else {
+                LOGF("FATAL: 三组参数都没能让引擎起来\n");
+                dumpTail(runLog, 60);
             }
 
             /* 回来之后重新拿 DRM 画列表 —— M0 先直接重启自己最简单可靠 */
