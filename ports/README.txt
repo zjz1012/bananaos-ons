@@ -28,7 +28,19 @@ BananaOS ONScripter 版
   assets/        像素字体，界面文字全靠它，必须有
   save/          存档目录（引擎写的）
   ONS模拟器.sh    Ports 入口
+  ONS自检.sh      排障入口（见下面「黑屏怎么报」）
   README.txt     本文件
+
+黑屏怎么报（进了游戏有声音但画面全黑时先跑这个）
+  Ports 里进「ONS自检」，它不经过启动器，直接让引擎独占屏幕跑两段试验：
+    试验 A：一段纯英文自检剧本（看得见十二行 SELFTEST LINE 就算上屏正常）
+    试验 B：真实游戏，12 秒后自动收
+  A 看得见、B 黑   → 引擎没问题，是游戏内容/编码的事
+  A 也黑           → 引擎的 SDL/DRM 在这台机器上没跑起来，看日志里的 SDL 报错
+  A、B 都有画面    → 是启动器交还 DRM 的时机问题
+  日志：roms/ons-selftest.log
+  注意：引擎走 SDL 的 kmsdrm，只驱动**一块**屏，另一块保持黑是正常的
+        （双屏输出要 M1 那版带 BananaOS 后端的引擎）
 
 依赖
   引擎只依赖 libc / libm / ld-linux（SDL2 全家桶都静态编在里面了），
@@ -45,6 +57,7 @@ BananaOS ONScripter 版
   roms/ons-launch.log     入口脚本日志：找到的目录、退出码、两个子日志都会抄进来
   ons/ui.log              启动器自己的日志（在 ons 目录里，跟 ons-ui 并排）
   ons/last-run.log        引擎的输出
+  roms/ons-selftest.log   自检结果（跑「ONS自检」才会有）
   ons/config.ini          设置
   以上都跟着 ons/ 走，不再固定写 /data/ons
 

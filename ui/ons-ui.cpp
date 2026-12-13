@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <unistd.h>
 #include <fcntl.h>
+#include <csignal>
 #include <sys/stat.h>
 
 #include <ft2build.h>
@@ -100,7 +101,7 @@ static constexpr long long kLongPressMs = 800;
 
 /* 二进制自己报版本。更新外挂时"文件存在"不等于"文件是新的"，
  * 屏幕和日志里能读到版本号，才不用在 PC 上猜时间戳。 */
-static constexpr const char *kUiVersion = "ons-ui 2026-12-13.12";
+static constexpr const char *kUiVersion = "ons-ui 2026-12-14.13";
 
 /* 字号只允许 12 的倍数：Fusion Pixel 是 12px 设计的像素字体，
  * 12/24/36 是整数倍放大，锐利；14/15/17/18 这类会糊。 */
@@ -1299,11 +1300,21 @@ int main(int argc, char **argv) {
              * 「进游戏闪退」。参数组合用几组常见写法各试一次，谁不打印
              * Usage 就用谁，省得再来回猜。 */
             const std::string runLog = dataPath("last-run.log");
-            struct Attempt { std::vector<std::string> args; std::string desc; };
+            /* pin=true 表示"钉死 kmsdrm+软件渲染"。第一组先钉：钉住之后 SDL
+             * 要么真的上屏，要么立刻报错 —— 不会再有"静默退到 dummy、只有声音"
+             * 这种既不成功也不失败的状态。万一这版官方二进制的 SDL 没编进
+             * kmsdrm（会直接 SDL_Init 失败），下一组就退回让它自己挑，不至于
+             * 因为一条环境变量把整条路堵死。 */
+            struct Attempt {
+                std::vector<std::string> args;
+                std::string desc;
+                bool pin;
+            };
             std::vector<Attempt> attempts = {
-                {{encArg, "--root", g.path}, encArg + " --root \"" + g.path + "\""},
-                {{"--root", g.path, encArg}, "--root \"" + g.path + "\" " + encArg},
-                {{"--root", g.path}, "--root \"" + g.path + "\""},
+                {{encArg, "--root", g.path}, encArg + " --root \"" + g.path + "\"  [钉 kmsdrm]", true},
+                {{encArg, "--root", g.path}, encArg + " --root \"" + g.path + "\"  [SDL 自选]", false},
+                {{"--root", g.path, encArg}, "--root \"" + g.path + "\" " + encArg + "  [钉 kmsdrm]", true},
+                {{"--root", g.path}, "--root \"" + g.path + "\"  [钉 kmsdrm]", true},
             };
 
             auto readAll = [&]() {
@@ -1315,8 +1326,55 @@ int main(int argc, char **argv) {
             int status = 0;
             pid_t pid = -1;
             bool running = false;
-            long long off = 0;
             int printed = 0;
+            std::string lastLine;
+            int dupCount = 0;
+            size_t loggedLines = 0;   // 已经抄过的完整行数（按行号而不是字节偏移推进：
+                                      // 引擎可能写半行就被截断，按字节偏移会把这半行抄成一行）
+
+            /* ★ 探针：交还 DRM 之后，「引擎到底有没有拿显示」必须亲眼看到。
+             *   以前只按「进程还活着 + 有声音」就以为起来了 —— 全黑也能满足这两条。
+             *   这里另开一个 fd（不 SetMaster，不抢持有者）回读 CRTC 挂的 fb，
+             *   再看一眼引擎进程的 fd 表里有没有 /dev/dri。 */
+            auto engineHasDri = [&](pid_t ep) {
+                char dirp[64];
+                std::snprintf(dirp, sizeof dirp, "/proc/%d/fd", int(ep));
+                DIR *d = opendir(dirp);
+                if (!d) return false;
+                bool hit = false;
+                while (dirent *e = readdir(d)) {
+                    char p[320], t[512];
+                    std::snprintf(p, sizeof p, "/proc/%d/fd/%s", int(ep), e->d_name);
+                    ssize_t n = readlink(p, t, sizeof t - 1);
+                    if (n <= 0) continue;
+                    t[n] = 0;
+                    if (std::strstr(t, "/dev/dri") || std::strstr(t, "/dev/fb")) { hit = true; break; }
+                }
+                closedir(d);
+                return hit;
+            };
+            auto probeEngine = [&](pid_t ep, const char *tag) {
+                bool dri = engineHasDri(ep);
+                int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC | O_NONBLOCK);
+                if (fd < 0) {
+                    LOGF("  [探针 %s] 打不开 /dev/dri/card0: %s\n", tag, strerror(errno));
+                    return dri;
+                }
+                for (auto &s : screens) {
+                    drmModeCrtc *now = drmModeGetCrtc(fd, s.crtcId);
+                    uint32_t orig = s.saved ? s.saved->buffer_id : 0u;
+                    bool taken = now && now->buffer_id && now->buffer_id != orig;
+                    LOGF("  [探针 %s] crtc %u: 现在挂的 fb=%u，交还前=%u → %s\n",
+                            tag, s.crtcId, now ? now->buffer_id : 0u, orig,
+                            taken ? "别人接手了（引擎上屏）" : "还是原来那块（没上屏）");
+                    if (now) drmModeFreeCrtc(now);
+                }
+                close(fd);
+                LOGF("  [探针 %s] 引擎握着显示设备：%s\n", tag,
+                        dri ? "有（SDL 走的是真的 kmsdrm）"
+                            : "没有（SDL 落在 dummy/离屏 —— 所以只有声音没有画面）");
+                return dri;
+            };
 
             for (size_t ai = 0; ai < attempts.size() && pid < 0; ++ai) {
                 LOGF("执行（参数组 %d）：%s\n", int(ai + 1),
@@ -1332,6 +1390,24 @@ int main(int argc, char **argv) {
                     if (chdir(g.path.c_str()) != 0) _exit(97);
                     setenv("BANANA_STRETCH", cfg.stretch ? "1" : "0", 1);
                     setenv("BANANA_BOTTOM_HUD", cfg.bottomHud ? "1" : "0", 1);
+                    /* ★ 官方二进制是给桌面 Linux 编的，SDL 的自动探测顺序是
+                     *   wayland → x11 → kmsdrm → offscreen → dummy。
+                     *   前两个设备上必然失败，kmsdrm 只要有一点不顺（比如 EGL/
+                     *   GLES 缺失、拿不到 master），SDL 会**静默**退到 dummy：
+                     *   进程活着、音频照放、画面永远黑 —— 就是「有声音、黑屏」。
+                     *   所以这里把驱动钉死：要么 kmsdrm 真跑起来，要么 SDL_Init
+                     *   直接失败并在 last-run.log 里留下一句明确的错，不再装没事。 */
+                    if (attempts[ai].pin) {
+                        setenv("SDL_VIDEODRIVER", "kmsdrm", 1);
+                        /* 视觉小说只需要软件渲染。设备上的 GLES 是 rockchip 私有
+                         * libmali，官方二进制未必对得上，强行走 GL 反而拿不到画面。 */
+                        setenv("SDL_RENDER_DRIVER", "software", 1);
+                        setenv("SDL_FRAMEBUFFER_ACCELERATION", "0", 1);
+                    } else {
+                        unsetenv("SDL_VIDEODRIVER");
+                        unsetenv("SDL_RENDER_DRIVER");
+                        unsetenv("SDL_FRAMEBUFFER_ACCELERATION");
+                    }
                     int fd = open(runLog.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
                     if (fd >= 0) {
                         dup2(fd, STDOUT_FILENO);
@@ -1346,15 +1422,32 @@ int main(int argc, char **argv) {
                     break;
                 }
 
-                /* 给它 1.2 秒：只有「立刻退出且打印了 Usage」才算参数被拒，
-                 * 否决就不能误杀真正跑起来的引擎。 */
+                /* ★ 观察窗 2.4 秒，判三件事：
+                 *   1) 参数被拒（打印 Usage 后秒退）
+                 *   2) SDL 起不来（钉了 kmsdrm 就会明确报错，不再假装成功）
+                 *   3) 起来了但**没拿显示**（fd 里没有 /dev/dri）—— 这正是
+                 *      「有声音、全黑」。钉住驱动仍拿不到，说明这版官方二进制里
+                 *      的 kmsdrm 在这台机器上用不了，立刻退到下一组让它自选。
+                 *   三件都不成立才认这一组。 */
                 bool exited = false;
-                for (int t = 0; t < 40; ++t) {
+                for (int t = 0; t < 80; ++t) {
                     if (waitpid(c, &status, WNOHANG) == c) { exited = true; break; }
                     usleep(30000);
                 }
-                if (exited && readAll().find("Usage:") != std::string::npos) {
-                    LOGF("  这组参数被拒（引擎打印了 Usage），换下一组\n");
+                std::string out = readAll();
+                bool rejected = exited && (out.find("Usage:") != std::string::npos ||
+                                           out.find("Couldn't initialize") != std::string::npos ||
+                                           out.find("SDL_Init") != std::string::npos);
+                bool noDisplay = !exited && attempts[ai].pin && !engineHasDri(c);
+                if (!exited) probeEngine(c, attempts[ai].pin ? "钉kmsdrm" : "SDLi自选");
+                if (rejected) {
+                    LOGF("  这组不行（引擎秒退并报错），换下一组\n");
+                    continue;
+                }
+                if (noDisplay) {
+                    LOGF("  钉了 kmsdrm 也没拿到显示 —— 换下一组，让它自己挑驱动\n");
+                    kill(c, SIGKILL);
+                    waitpid(c, &status, 0);
                     continue;
                 }
                 pid = c;
@@ -1362,21 +1455,44 @@ int main(int argc, char **argv) {
             }
 
             if (pid > 0) {
+                long long engineAt = nowMs();
+                bool probedAgain = false;   // 起手已探过一次，跑满 6 秒再复检一遍
                 while (running) {
                     pid_t w = waitpid(pid, &status, WNOHANG);
                     if (w == pid || w < 0) break;
+                    if (!probedAgain && nowMs() - engineAt >= 6000) {
+                        probedAgain = true;
+                        probeEngine(pid, "6s");
+                    }
                     /* 引擎每吐一行就抄一行：卡在启动画面上也知道它停在哪 */
                     if (printed < 400) {
-                        std::ifstream ef(runLog.c_str(), std::ios::binary);
-                        if (ef) {
-                            ef.seekg(off);
-                            std::string line;
-                            while (std::getline(ef, line) && printed < 400) {
-                                LOGF("  [引擎] %s\n", line.c_str());
-                                ++printed;
+                        std::string all = readAll();
+                        size_t lastNl = all.rfind('\n');
+                        if (lastNl != std::string::npos) {
+                            size_t at = 0, idx = 0;
+                            while (at <= lastNl) {
+                                size_t nl = all.find('\n', at);
+                                if (nl == std::string::npos || nl > lastNl) break;
+                                std::string line = all.substr(at, nl - at);
+                                at = nl + 1;
+                                ++idx;
+                                if (idx <= loggedLines) continue;   // 已经抄过
+                                loggedLines = idx;
+                                /* 同一行连刷（找不到 cursor*.bmp 就是这样）会几十毫秒
+                                 * 把 400 行额度吃光，后面真正有用的一行都留不下。
+                                 * 连刷超过 3 次就折叠成一句计数。 */
+                                if (line == lastLine) {
+                                    if (++dupCount <= 3) { LOGF("  [引擎] %s\n", line.c_str()); ++printed; }
+                                } else {
+                                    if (dupCount > 3)
+                                        LOGF("  [引擎] …上面那行又重复了 %d 次\n", dupCount - 3);
+                                    lastLine = line;
+                                    dupCount = 1;
+                                    LOGF("  [引擎] %s\n", line.c_str());
+                                    ++printed;
+                                }
+                                if (printed >= 400) break;
                             }
-                            std::streamoff pos = ef.tellg();
-                            if (pos > 0) off = (long long)pos;
                         }
                     }
                     usleep(300000);
