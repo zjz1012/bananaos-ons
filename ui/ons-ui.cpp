@@ -61,19 +61,20 @@ constexpr uint32_t ink         = 0x1A1B26;
 static constexpr int W = 640;
 static constexpr int H = 480;
 
-// 列表可视行数
-static constexpr int kRows = 5;
-static constexpr int kRowH = 52;
+// 列表可视行数。4 行 x 62 比 5 行 x 52 舒展：后者名字(24px)和路径(12px)
+// 之间只剩 3px，视觉上贴在一起。
+static constexpr int kRows = 4;
+static constexpr int kRowH = 62;
 
 // 布局骨架（外框 24..456）
 //   header  44..102
-//   list    112..372
-//   status  378
-//   buttons 400..440
+//   list    112..360
+//   status  366
+//   buttons 388..428
 static constexpr int kListY = 112;
-static constexpr int kListH = kRows * kRowH;   // 260
-static constexpr int kStatusY = 378;
-static constexpr int kBtnY = 400;
+static constexpr int kListH = kRows * kRowH;   // 248
+static constexpr int kStatusY = 366;
+static constexpr int kBtnY = 388;
 static constexpr int kBtnH = 40;
 
 /* 字号只允许 12 的倍数：Fusion Pixel 是 12px 设计的像素字体，
@@ -396,11 +397,11 @@ static void renderList(Canvas &cv, Font &f, const Config &c, const std::vector<G
     cv.strokeRoundRect(44, kListY, 552, kListH, 12, 2, color::borderSoft);
 
     if (games.empty()) {
-        f.draw(cv, "没找到游戏", 320, kListY + 78, fs::huge, color::textMute, 1);
-        f.draw(cv, "把 ONS 游戏目录放到这里：", 320, kListY + 138, fs::small, color::textDim, 1);
-        f.draw(cv, c.root, 320, kListY + 158, fs::big, color::cyan, 1);
+        f.draw(cv, "没找到游戏", 320, kListY + 70, fs::huge, color::textMute, 1);
+        f.draw(cv, "把 ONS 游戏目录放到这里：", 320, kListY + 126, fs::small, color::textDim, 1);
+        f.draw(cv, c.root, 320, kListY + 146, fs::big, color::cyan, 1);
         f.draw(cv, "一个游戏一个文件夹，里面要有 nscript.dat 或 arc.nsa",
-               320, kListY + 196, fs::small, color::textMute, 1);
+               320, kListY + 184, fs::small, color::textMute, 1);
     } else {
         for (int row = 0; row < kRows; ++row) {
             int idx = scroll + row;
@@ -408,26 +409,26 @@ static void renderList(Canvas &cv, Font &f, const Config &c, const std::vector<G
             int y = kListY + 4 + row * kRowH;
             bool on = (size_t(idx) == sel);
             const Game &g = games[size_t(idx)];
-            const int itemH = kRowH - 4;
+            const int itemH = kRowH - 4;   // 58
 
             if (on) {
                 cv.fillRoundRect(54, y, 532, itemH, 8, 0x2C3350);
                 cv.strokeRoundRect(54, y, 532, itemH, 8, 2, color::gold);
-                cv.fillRoundRect(54, y + 6, 4, itemH - 12, 2, color::gold);
+                cv.fillRoundRect(54, y + 8, 4, itemH - 16, 2, color::gold);
             }
 
             /* 序号方块 */
-            cv.fillRoundRect(68, y + 9, 30, 30, 7,
+            cv.fillRoundRect(68, y + 13, 30, 30, 7,
                              on ? color::gold : color::panel, on ? 255 : 200);
             char num[8];
             std::snprintf(num, sizeof num, "%02d", idx + 1);
-            f.draw(cv, num, 83, y + 16, fs::small, on ? color::ink : color::textMute, 1);
+            f.draw(cv, num, 83, y + 20, fs::small, on ? color::ink : color::textMute, 1);
 
-            /* 名字 + 路径（名字 24px，路径 12px，正好 1:2） */
+            /* 名字 24px + 路径 12px，上距 4 下距 14 */
             const int nameX = 112;
-            f.draw(cv, f.elide(g.name, fs::big, 330), nameX, y + 1, fs::big,
+            f.draw(cv, f.elide(g.name, fs::big, 330), nameX, y + 4, fs::big,
                    on ? color::textHi : color::text);
-            f.draw(cv, f.elide(g.path, fs::small, 400), nameX, y + 28, fs::small,
+            f.draw(cv, f.elide(g.path, fs::small, 400), nameX, y + 32, fs::small,
                    color::textMute);
 
             /* 编码 pill */
@@ -435,8 +436,8 @@ static void renderList(Canvas &cv, Font &f, const Config &c, const std::vector<G
             int ew = f.measure(enc, fs::small) + 18;
             uint32_t ec = (std::string(enc) == "gbk") ? color::magenta
                         : (std::string(enc) == "sjis") ? color::cyan : color::green;
-            cv.pill(570 - ew, y + 13, ew, 22, 0x2A2F45, ec);
-            f.draw(cv, enc, 570 - ew / 2, y + 18, fs::small, ec, 1);
+            cv.pill(570 - ew, y + 17, ew, 22, 0x2A2F45, ec);
+            f.draw(cv, enc, 570 - ew / 2, y + 22, fs::small, ec, 1);
         }
 
         /* 滚动条 */

@@ -263,7 +263,7 @@ jobs:
             -L/tmp/ft-arm64/usr/lib/aarch64-linux-gnu \
             -Wl,-rpath-link,/tmp/drm-arm64/usr/lib/aarch64-linux-gnu \
             -Wl,-rpath-link,/tmp/ft-arm64/usr/lib/aarch64-linux-gnu \
-            -ldrm -lfreetype -o /tmp/ons-ui
+            -ldrm -l:libfreetype.so.6 -o /tmp/ons-ui
           file /tmp/ons-ui
           aarch64-linux-gnu-readelf -d /tmp/ons-ui | grep NEEDED || true
 
