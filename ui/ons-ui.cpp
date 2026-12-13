@@ -40,11 +40,13 @@
 // 用户拿到的现场证据一直是"卡根那份 launch.log"，而 ui.log 在 ons 目录里，
 // 经常没被捞出来。所有日志除了走 stderr（freopen 到 ons/ui.log），
 // 再镜像一份到卡根 /roms/ons-ui.log —— 插电脑就能看见。
-static FILE *gCardLog = nullptr;
-#define LOGF(...)                                  \
-    do {                                           \
-        std::fprintf(stderr, __VA_ARGS__);          \
-        if (gCardLog) std::fprintf(gCardLog, __VA_ARGS__); \
+static FILE *gCardLog = nullptr;   // 卡根镜像（插电脑可见）
+static FILE *gFileLog = nullptr;    // 自己目录下的 ui.log
+#define LOGF(...)                                          \
+    do {                                                   \
+        std::fprintf(stderr, __VA_ARGS__);                  \
+        if (gFileLog) std::fprintf(gFileLog, __VA_ARGS__);  \
+        if (gCardLog) std::fprintf(gCardLog, __VA_ARGS__);  \
     } while (0)
 
 // ---------------------------------------------------------------- 配色
@@ -98,7 +100,7 @@ static constexpr long long kLongPressMs = 800;
 
 /* 二进制自己报版本。更新外挂时"文件存在"不等于"文件是新的"，
  * 屏幕和日志里能读到版本号，才不用在 PC 上猜时间戳。 */
-static constexpr const char *kUiVersion = "ons-ui 2026-12-13.8";
+static constexpr const char *kUiVersion = "ons-ui 2026-12-13.10";
 
 /* 字号只允许 12 的倍数：Fusion Pixel 是 12px 设计的像素字体，
  * 12/24/36 是整数倍放大，锐利；14/15/17/18 这类会糊。 */
@@ -708,21 +710,18 @@ int main(int argc, char **argv) {
      * 先把 stderr 落盘：后面每一步失败都能追到原因。
      * 用追加模式 —— execv 重启自己时不会把上一次的现场抹掉。 */
     ::mkdir(gDataDir.c_str(), 0755);
-    const std::string uiLog = dataPath("ui.log");
-    std::string logWhere = uiLog;
-    if (!std::freopen(uiLog.c_str(), "a", stderr)) {
-        logWhere = "/tmp/ons-ui.log";
-        if (!std::freopen(logWhere.c_str(), "a", stderr))
-            LOGF("warn: ui.log 打不开（%s）\n", uiLog.c_str());
-    }
-    /* 无缓冲：launch 分支最后是 execv 换进程，stdio 缓冲不会自动 flush，
-     * 全缓冲模式下「启动：xxx」这类关键行会整段消失。 */
+    /* 不再 freopen 到 ui.log：上一版 freopen 到 /data/ons/ui.log（现在是 bind
+     * 挂载点），结果连一行都没落盘，说明这条路不能依赖。
+     * 现在 stderr 保持指向脚本给的日志（那条已经验证可写），另外再 fopen
+     * ui.log 与卡根镜像两份 —— 三路各写各的，断哪条都还有别的能看。 */
     std::setvbuf(stderr, nullptr, _IONBF, 0);
-    /* 卡根镜像：用户每次只能捞到卡根那份日志，内容就写到这里 */
+    const std::string uiLog = dataPath("ui.log");
+    gFileLog = std::fopen(uiLog.c_str(), "a");
     {
         const char *cands[] = {"/roms/ons-ui.log", "/data/roms/ons-ui.log"};
         for (auto c : cands) if ((gCardLog = std::fopen(c, "a")) != nullptr) break;
     }
+    const std::string logWhere = gFileLog ? uiLog : std::string("(ui.log 打不开)");
     LOGF("\n=== ons-ui start %lld (%s) ===\n",
                  static_cast<long long>(std::time(nullptr)), kUiVersion);
     LOGF("exeDir=%s\ndataDir=%s\nlog=%s\nmirror=%s\n",
@@ -1296,19 +1295,62 @@ int main(int argc, char **argv) {
             const std::string engine = dataPath("onsyuri");
             /* 一定要先 cd 进游戏目录：ONS 是拿 cwd 去开 0.txt / nscript.dat /
              * arc.nsa 的，cwd 还在 roms/ports 时引擎第一件事就是打不开脚本，
-             * 立刻退出 —— 表现出来就是「进游戏闪退」。 */
+             * 立刻退出 —— 表现出来就是「进游戏闪退」。
+             *
+             * 原来用 system()，它会把我们整个阻塞住：引擎要是挂在那儿既不
+             * 显示也不退出，外面一条日志都看不到。改成 fork + 轮询，引擎每
+             * 吐一行就抄一行，卡住时也知道它停在哪一句。 */
             const std::string runLog = dataPath("last-run.log");
-            std::string cmd = "cd \"" + g.path + "\" && "
-                              "BANANA_STRETCH=" + std::string(cfg.stretch ? "1" : "0") +
-                              " BANANA_BOTTOM_HUD=" + std::string(cfg.bottomHud ? "1" : "0") +
-                              " \"" + engine + "\" " + encArg +
-                              " \"" + g.path + "\" >\"" + runLog + "\" 2>&1";
-            LOGF("执行：%s\n", cmd.c_str());
-            int rc = ::system(cmd.c_str());
-            const int code = WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
-            LOGF("onsyuri exited with %d%s\n", code,
-                 WIFSIGNALED(rc) ? "（被信号杀掉）" : "");
-            dumpTail(runLog, 60);
+            LOGF("执行：cd \"%s\" && \"%s\" %s \"%s\"\n",
+                 g.path.c_str(), engine.c_str(), encArg.c_str(), g.path.c_str());
+            fflush(nullptr);
+
+            pid_t pid = fork();
+            if (pid == 0) {
+                if (chdir(g.path.c_str()) != 0) _exit(97);
+                setenv("BANANA_STRETCH", cfg.stretch ? "1" : "0", 1);
+                setenv("BANANA_BOTTOM_HUD", cfg.bottomHud ? "1" : "0", 1);
+                int fd = open(runLog.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (fd >= 0) {
+                    dup2(fd, STDOUT_FILENO);
+                    dup2(fd, STDERR_FILENO);
+                    if (fd > 2) close(fd);
+                }
+                execl(engine.c_str(), engine.c_str(), encArg.c_str(),
+                      g.path.c_str(), (char *)nullptr);
+                _exit(127);
+            }
+
+            int status = 0;
+            if (pid < 0) {
+                LOGF("FATAL: fork 失败: %s\n", strerror(errno));
+            } else {
+                long long off = 0;
+                int printed = 0;
+                while (true) {
+                    pid_t w = waitpid(pid, &status, WNOHANG);
+                    if (w == pid || w < 0) break;
+                    /* 把引擎新写的行实时抄过来（上限防刷屏） */
+                    std::ifstream ef(runLog.c_str(), std::ios::binary);
+                    if (ef && printed < 400) {
+                        ef.seekg(off);
+                        std::string line;
+                        while (std::getline(ef, line) && printed < 400) {
+                            LOGF("  [引擎] %s\n", line.c_str());
+                            ++printed;
+                        }
+                        std::streamoff pos = ef.tellg();
+                        if (pos > 0) off = (long long)pos;
+                    }
+                    usleep(300000);
+                }
+                if (WIFEXITED(status))
+                    LOGF("onsyuri 退出码 %d\n", WEXITSTATUS(status));
+                else if (WIFSIGNALED(status))
+                    LOGF("onsyuri 被信号 %d 杀掉\n", WTERMSIG(status));
+                /* 一行都没吐出来（比如 exec 就失败）才补抄一遍，避免重复刷屏 */
+                if (printed == 0) dumpTail(runLog, 60);
+            }
 
             /* 回来之后重新拿 DRM 画列表 —— M0 先直接重启自己最简单可靠 */
             ::system("sync");

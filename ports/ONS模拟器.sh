@@ -130,10 +130,12 @@ fi
 # 引擎输出单独落一份，界面闪退时能分开看是界面挂了还是引擎挂了
 # stderr 另外再接一份到卡日志：万一 ui.log 打不开，这里还有字可看
 # 重定向单独做：万一失败，能明确写一句，而不是伪装成「启动器闪退」
+log "启动 UI：$UI  $(date 2>/dev/null)"
 {
     "$UI" >> "$LOG"
 } 2>> "$CARDLOG"
 rc=$?
+log "UI 返回 rc=$rc  $(date 2>/dev/null)"
 if [ "$rc" = 1 ] && [ ! -s "$LOG" ] && [ ! -f "${ONS_ROOT:-/data/ons}/ui.log" ]; then
     log "注意：rc=1 且没有任何输出 —— 大概率还是日志重定向没打开（LOG=$LOG）"
 fi
