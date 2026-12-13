@@ -333,10 +333,17 @@ jobs:
           cp -r dist/assets /tmp/stage/ons/assets
           mkdir -p /tmp/stage/ons/save
           cd /tmp/stage && zip -qr9 /tmp/ons-loader-full.zip ons
+          # 根目录再放一份入口脚本：整包解到 roms/ports 的话，脚本正好落在该在的地方
+          # （ons/ 会被入口脚本自己认出来，见 ports/ONS模拟器.sh 里的 try_root）
+          zip -qj9 /tmp/ons-loader-full.zip "$GITHUB_WORKSPACE/ports/ONS模拟器.sh"
           # 打包自检：这三样少一个，设备上就是闪退
           for f in ons/ons-ui ons/onsyuri ons/assets/fusion-pixel-12px-proportional-zh_hans.ttf; do
             test -f "$f" || { echo "FAIL: 包里缺 $f"; exit 1; }
           done
+          # 根目录入口脚本丢了，用户解到 roms/ports 就得手工搬
+          n=$(unzip -l /tmp/ons-loader-full.zip | grep -c 'ONS模拟器\.sh')
+          echo "入口脚本份数=$n（应为 2：包根 + ons/ 内）"
+          test "$n" -ge 2 || { echo "FAIL: 包根缺 ONS模拟器.sh"; exit 1; }
           unzip -l /tmp/ons-loader-full.zip
           ls -lh /tmp/ons-loader-full.zip
 
