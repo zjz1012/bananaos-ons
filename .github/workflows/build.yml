@@ -1,0 +1,174 @@
+name: build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+env:
+  ONSYURI_TAG: v0.7.7beta
+  ONSYURI_REPO: https://github.com/YuriSizuku/OnscripterYuri.git
+  THIRDPARTY_URL: https://github.com/YuriSizuku/OnscripterYuri/releases/download/v0.6/thirdparty_build.tar.gz
+
+jobs:
+  # 第一步：在 x86_64 上把补丁 + 后端真正编译一遍，并冒烟跑。
+  # 这一步的价值是「代码到底对不对」，不产出发布物。
+  smoke:
+    name: 编译 + 冒烟 (x86_64)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 取上游源码
+        run: git clone --depth 1 --branch "$ONSYURI_TAG" "$ONSYURI_REPO" upstream
+
+      - name: 装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config \
+            libsdl2-dev libsdl2-image-dev libsdl2-ttf-dev libsdl2-mixer-dev \
+            libdrm-dev libfontconfig1-dev libfreetype6-dev libpng-dev \
+            libjpeg-dev libbz2-dev liblua5.4-dev lua5.4 fonts-dejavu-core
+
+      - name: 打补丁
+        run: python3 apply_patches.py upstream
+
+      - name: 配置
+        run: |
+          cmake -B upstream/build -S upstream -G "Unix Makefiles" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBANANA_DRM=ON
+
+      - name: 编译
+        run: cmake --build upstream/build -j"$(nproc)"
+
+      - name: 冒烟跑（无 DRM 环境，验证补丁被调用且不崩）
+        run: |
+          mkdir -p smoke && cd smoke
+          # 最小 ONS 剧本：只 wait 然后 end，不依赖任何素材
+          printf '*define\ngame\n*start\nwait 200\nend\n' > nscript.dat
+          set +e
+          timeout 20 env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
+            ../upstream/build/onsyuri > out.log 2>&1
+          code=$?
+          set -e
+          echo "--- exit=$code ---"
+          head -60 out.log
+          echo "--- 断言 ---"
+          if grep -qiE 'segmentation|core dumped|double free' out.log; then
+            echo "FAIL: 进程崩了"; exit 1
+          fi
+          if ! grep -q 'bananaons:' out.log; then
+            echo "FAIL: 补丁没被调用（没看到 bananaons: 前缀）"; exit 1
+          fi
+          grep -q 'bananaons: open /dev/dri/card0' out.log \
+            && echo "OK: 无 DRM 环境下后端优雅退出"
+          test -x ../upstream/build/onsyuri || { echo "FAIL: 没产物"; exit 1; }
+          echo "SMOKE-OK"
+
+      - name: 存日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-log
+          path: smoke/out.log
+          if-no-files-found: ignore
+
+  # 第二步：aarch64 交叉编译，产出能直接扔进 BananaOS 的二进制。
+  # 依赖复用上游官方发的 thirdparty_build.tar.gz（里面已有 aarch64 静态 SDL2 全家桶）。
+  aarch64:
+    name: 交叉编译 (aarch64)
+    runs-on: ubuntu-22.04
+    needs: smoke
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 取上游源码
+        run: git clone --depth 1 --branch "$ONSYURI_TAG" "$ONSYURI_REPO" upstream
+
+      - name: 装交叉工具链
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config crossbuild-essential-arm64
+
+      - name: 取预编译依赖
+        run: |
+          curl -fsSL -o thirdparty_build.tar.gz "$THIRDPARTY_URL"
+          tar xzf thirdparty_build.tar.gz -C upstream
+          echo "--- thirdparty 内容 ---"
+          ls upstream/thirdparty/build/
+
+      - name: 备齐 libdrm (arm64)
+        run: |
+          PORT=upstream/thirdparty/build/arch_linuxa64
+          test -d "$PORT" || { echo "! 没有 arch_linuxa64"; exit 1; }
+          sudo dpkg --add-architecture arm64
+          echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy main universe" \
+            | sudo tee /etc/apt/sources.list.d/arm64.list >/dev/null
+          # 主源限定成 amd64，否则 apt 会去 ports 上找 amd64 包
+          sudo sed -i -E 's|^deb (\[[^]]*\] )?http://(archive\|security)\.ubuntu\.com|deb [arch=amd64] http://\2.ubuntu.com|' \
+            /etc/apt/sources.list || true
+          sudo sed -i -E 's|^deb http://(archive\|security)\.ubuntu\.com|deb [arch=amd64] http://\1.ubuntu.com|' \
+            /etc/apt/sources.list || true
+          grep -E '^deb ' /etc/apt/sources.list || true
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libdrm-dev:arm64
+          # 塞进 STATIC_PORT_ROOT，让 CMAKE_SYSROOT 下的链接器找得到
+          sudo cp -a /usr/lib/aarch64-linux-gnu/libdrm.so* "$PORT/lib/" 2>/dev/null || true
+          sudo cp -a /usr/include/xf86drm.h /usr/include/xf86drmMode.h "$PORT/include/"
+          sudo cp -a /usr/include/libdrm "$PORT/include/" 2>/dev/null || true
+          ls -la "$PORT"/lib/libdrm* "$PORT"/include/xf86drm*
+
+      - name: 打补丁
+        run: python3 apply_patches.py upstream
+
+      - name: 交叉配置
+        run: |
+          PORT="$(pwd)/upstream/thirdparty/build/arch_linuxa64"
+          cmake -B upstream/build_a64 -S upstream -G "Unix Makefiles" \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_SYSROOT="$PORT" \
+            -DSTATIC_PORT_ROOT="$PORT" \
+            -DBANANA_DRM=ON
+
+      - name: 交叉编译
+        run: cmake --build upstream/build_a64 -j"$(nproc)"
+
+      - name: 检查产物
+        run: |
+          BIN=upstream/build_a64/onsyuri
+          test -f "$BIN" || { echo "FAIL: 没产物"; exit 1; }
+          file "$BIN"
+          echo "--- 动态依赖 ---"
+          aarch64-linux-gnu-readelf -d "$BIN" | grep -E 'NEEDED|RPATH|RUNPATH' || true
+          echo "--- 大小 ---"
+          ls -lh "$BIN"
+          # 只允许这些外部依赖：libc / libm / libgcc / libstdc++ / libdrm / ld-linux
+          if aarch64-linux-gnu-readelf -d "$BIN" | grep NEEDED \
+              | grep -vE 'libc\.so|libm\.so|libgcc_s|libstdc\+\+|libdrm|ld-linux'; then
+            echo "WARN: 有预期外的动态依赖，设备上可能缺库"
+          fi
+
+      - name: 命名 + 上传
+        run: |
+          mkdir -p dist
+          cp upstream/build_a64/onsyuri dist/onsyuri_aarch64_bananaos
+          aarch64-linux-gnu-strip dist/onsyuri_aarch64_bananaos || true
+          ls -lh dist/
+          (
+            echo "commit: ${{ github.sha }}"
+            echo "onsyuri: $ONSYURI_TAG"
+            aarch64-linux-gnu-readelf -d dist/onsyuri_aarch64_bananaos | grep NEEDED || true
+          ) > dist/INFO.txt
+          cat dist/INFO.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: onsyuri-aarch64-bananaos
+          path: dist/*

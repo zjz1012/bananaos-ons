@@ -1,0 +1,15 @@
+# 上游源码不进本仓库（CI 里现场克隆）
+upstream/
+build/
+build_*/
+smoke/
+dist/
+
+# Python
+__pycache__/
+*.pyc
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
