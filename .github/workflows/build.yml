@@ -265,6 +265,106 @@ jobs:
           path: smoke/out.log
           if-no-files-found: ignore
 
+  # ★ 主线：把上游自带的 libretro 核心交叉编译出来，交给设备上的 RetroArch 跑。
+  #   实机探针已经证明：官方预编译 bin 里的静态 SDL2 在这台机器上**一个视频后端都没有**
+  #     kmsdrm / fbcon / fbdev / x11 / wayland → "not available"
+  #     只有 dummy / offscreen 能起来 ⇒ 有声音、全黑（就是用户看到的现象）
+  #   所以问题不在启动器、不在 DRM 交接，而在「这份二进制里没有任何绘制后端」。
+  #   libretro 版把视频/音频/按键全部交给 RetroArch，SDL 视频后端缺什么就都无所谓。
+  #   上游这份核心的依赖（SDL2/image/mixer/ttf/lua/bzip2/freetype）全都自带，
+  #   交叉编译不需要任何设备侧 sysroot。
+  libretro:
+    name: 交叉编译 libretro 核心
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 取上游源码
+        run: git clone --depth 1 --branch "$ONSYURI_TAG" "$ONSYURI_REPO" upstream
+
+      - name: 装交叉工具链
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake crossbuild-essential-arm64
+
+      # GBK 分支在 UTF-8 源文件里是 3 字节/字，上游按 SJIS 的 2 字节算大小，
+      # 7 处 strcpy 越界。官方二进制没崩只是因为编译时没开 fortify；
+      # 我们自己编必须先把缓冲区放大，否则 -O2 + 现代 glibc 会 __chk_fail → SIGABRT。
+      - name: 放大编码表缓冲区
+        run: python3 tools/fortify_fix.py upstream/src/onsyuri
+
+      - name: 写 aarch64 toolchain
+        run: |
+          cat > /tmp/aarch64.cmake <<'EOF'
+          set(CMAKE_SYSTEM_NAME Linux)
+          set(CMAKE_SYSTEM_PROCESSOR aarch64)
+          set(CMAKE_C_COMPILER aarch64-linux-gnu-gcc)
+          set(CMAKE_CXX_COMPILER aarch64-linux-gnu-g++)
+          set(CMAKE_FIND_ROOT_PATH /usr/aarch64-linux-gnu)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          EOF
+          cat /tmp/aarch64.cmake
+
+      - name: 编译核心
+        run: |
+          # 核心是 .so：libstdc++/libgcc 一律静态进去，设备上就不需要 GLIBCXX_*。
+          cmake -S upstream/src/onsyuri_libretro -B build-core \
+            -DCMAKE_TOOLCHAIN_FILE=/tmp/aarch64.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="-O2" \
+            -DCMAKE_CXX_FLAGS="-O2" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+          cmake --build build-core -j"$(nproc)"
+
+      - name: 验产物（架构 / 依赖 / glibc 版本上限）
+        run: |
+          SO=build-core/onsyuri_libretro.so
+          test -f "$SO" || { echo "FAIL: 没产物"; exit 1; }
+          ls -lh "$SO"
+          file "$SO"
+          case "$(file -b "$SO")" in
+            *aarch64*) echo "OK: aarch64" ;;
+            *) echo "FAIL: 不是 aarch64"; exit 1 ;;
+          esac
+          echo "--- NEEDED ---"
+          aarch64-linux-gnu-readelf -d "$SO" | grep NEEDED || true
+          echo "--- 需要的最高 GLIBC 版本 ---"
+          MAXV=$(aarch64-linux-gnu-readelf --version-info "$SO" \
+                 | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV | tail -1)
+          echo "最高 $MAXV（设备是 GLIBC_2.34）"
+          # 设备 glibc 2.34；超过就说明必须在更老的发行版里编，不能带病下机
+          for v in $MAXV; do
+            n=$(echo "$v" | sed 's/GLIBC_//')
+            awk -v a="$n" -v b="2.34" 'BEGIN{split(a,x,".");split(b,y,".");
+              if (x[1]>y[1] || (x[1]==y[1] && x[2]>y[2])) {print "FAIL: 需要 "a" > 设备的 2.34"; exit 1}}'
+          done
+          # GLIBCXX 依赖必须为空（静态链接了 libstdc++）
+          if aarch64-linux-gnu-readelf --version-info "$SO" | grep -q GLIBCXX; then
+            echo "FAIL: 还依赖 GLIBCXX（-static-libstdc++ 没生效）"; exit 1
+          fi
+          echo "OK: 无 GLIBCXX 依赖"
+
+      - name: 打包（入口脚本 + 核心）
+        run: |
+          mkdir -p stage/ons
+          cp build-core/onsyuri_libretro.so stage/ons/
+          cp "ports/ONS核心.sh" stage/ONS核心.sh
+          chmod 755 stage/ONS核心.sh stage/ons/onsyuri_libretro.so
+          ( cd stage && zip -qr9 ../ons-core.zip ONS核心.sh ons )
+          unzip -l ons-core.zip
+          for f in ONS核心.sh ons/onsyuri_libretro.so; do
+            MODE=$(unzip -Z ons-core.zip "$f" | awk 'NR==1{print $1}')
+            echo "$f mode=$MODE"
+            case "$MODE" in *x*) : ;; *) echo "FAIL: $f 没有执行位"; exit 1 ;; esac
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ons-core
+          path: ons-core.zip
+
   # 第二步：aarch64 交叉编译，产出能直接扔进 BananaOS 的二进制。
   # 依赖复用上游官方发的 thirdparty_build.tar.gz（里面已有 aarch64 静态 SDL2 全家桶）。
   aarch64:
