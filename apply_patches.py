@@ -240,6 +240,13 @@ def main():
         "\n"
         "endfunction()\n\nfunction(config_darwin TARGET_NAME)",
         "CMake: BANANA_DRM switch",
+    ), (
+        # MinSizeRel 分支在链接时带了 "-s"（strip -s），符号表和行号表全被抹掉。
+        # 结果就是设备崩了只有 +0x8be0c 这种裸偏移，一轮上机只能换一串地址回来。
+        # 只留 -flto（代码生成不变，布局不变），去掉 -s。
+        '        target_link_options(${TARGET_NAME} PRIVATE "-s" "-flto")',
+        '        target_link_options(${TARGET_NAME} PRIVATE "-flto")',
+        "CMake: keep symbols (drop -s)",
     )])
 
     print("\n补丁完成。")

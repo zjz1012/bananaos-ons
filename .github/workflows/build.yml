@@ -317,6 +317,13 @@ jobs:
           for a in 0x8be0c 0x2a17bc; do
             echo "=== $a ==="
             aarch64-linux-gnu-addr2line -f -C -i -e "$BIN" "$a" || true
+            echo "--- 附近符号 ---"
+            aarch64-linux-gnu-nm -C -n --defined-only "$BIN" 2>/dev/null \
+              | awk -v t="$a" 'BEGIN{t=strtonum(t)} {v=strtonum("0x"$1); if (v<=t) lo=$0; else if (v<=t+0x800) print "  +"sprintf("%x",v-t)"  "$3} END{print "  <= "$0}' | head -12
+            echo "--- 反汇编（看它到底调了哪个 *_chk）---"
+            aarch64-linux-gnu-objdump -d --line-numbers \
+              --start-address=$((a-0x60)) --stop-address=$((a+0x20)) "$BIN" 2>/dev/null \
+              | grep -E 'bl|strcpy|memcpy|sprintf|snprintf|>:' | head -12
           done
 
       - name: 交叉编译像素风启动器
