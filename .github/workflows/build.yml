@@ -116,6 +116,13 @@ jobs:
           # 必须叫 0.txt —— nscript.dat 是加密格式（encrypt_mode=1），
           # 明文写进去会被当密文解，报 Label "define" is not found 然后 exit 255。
           printf '*define\ngame\n*start\nwait 200\nend\n' > 0.txt
+          # 没有 default.ttf 引擎直接 exit 255，冒烟得先备一个字体
+          if [ -f /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ]; then
+            cp /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf default.ttf
+          else
+            curl -fsSL -o default.ttf "$PIXEL_FONT_URL"
+          fi
+          test -s default.ttf || { echo "FAIL: 没备到字体"; exit 1; }
           set +e
           timeout 20 env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
             ../upstream/build/onsyuri > out.log 2>&1
