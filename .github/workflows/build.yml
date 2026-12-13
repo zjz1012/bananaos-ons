@@ -384,6 +384,61 @@ jobs:
           name: ons-core
           path: ons-core.zip
 
+  # ★ 主线（按用户要求）：不用 RetroArch，也不要官方那个没有 kmsdrm 的预编译包。
+  #   跟其它掌机端口一样的做法 —— 自己编一套**带 kmsdrm 的 SDL2**，静态链进 onsyuri，
+  #   直接吃单块屏。
+  #   实测：Debian 2.32.4 的 libSDL2.so 里连 "kmsdrm" 字符串都没有，
+  #        上游官方 arm64 包运行时也报 "kmsdrm not available" —— 所以必须自己编。
+  #   在 arm64 容器里编（bullseye，glibc 2.31 < 设备 2.34），不搞交叉 sysroot 那套。
+  native-kms:
+    name: 原生单屏（自编 SDL2 kmsdrm）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: 编 SDL2(kmsdrm) + onsyuri（arm64 容器内原生编译）
+        run: |
+          mkdir -p dist/native
+          docker run --rm --platform linux/arm64 \
+            -v "$PWD:/w" -w /w \
+            -e ONSYURI_TAG -e ONSYURI_REPO -e THIRDPARTY_URL -e SDL_VER \
+            arm64v8/debian:bullseye \
+            sh tools/build_native_kms.sh /w /w/dist/native 2>&1 | tail -60
+
+      - name: 打包 + 断言
+        run: |
+          set -e
+          BIN=dist/native/onsyuri
+          test -x "$BIN" || { echo "FAIL: 没有产物"; exit 1; }
+          ls -lh "$BIN"
+          # 必须真的带 kmsdrm（静态链进来的 SDL2），否则又是一轮黑屏
+          grep -aq kmsdrm "$BIN" || { echo "FAIL: 产物里没有 kmsdrm"; exit 1; }
+          # 不能是那个官方二进制（3,795,296 字节）
+          sz=$(wc -c < "$BIN")
+          echo "大小=$sz"
+          test "$sz" -gt 5000000 || { echo "FAIL: 大小不对，像官方包"; exit 1; }
+          # 动态依赖只允许 libc/libm 这一类，不能拖进来一堆 GL
+          readelf -d "$BIN" | grep NEEDED || true
+          if readelf -d "$BIN" | grep -q "libSDL2"; then
+            echo "FAIL: 还在依赖外部 libSDL2（没静态链进去）"; exit 1
+          fi
+          mkdir -p stage/ons
+          cp "$BIN" stage/ons/onsyuri
+          cp "ports/ONS单屏.sh" stage/ONS单屏.sh
+          chmod 755 stage/ONS单屏.sh stage/ons/onsyuri
+          ( cd stage && zip -qr9 ../ons-single.zip ONS单屏.sh ons )
+          unzip -l ons-single.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ons-single
+          path: ons-single.zip
+
   # 第二步：aarch64 交叉编译，产出能直接扔进 BananaOS 的二进制。
   # 依赖复用上游官方发的 thirdparty_build.tar.gz（里面已有 aarch64 静态 SDL2 全家桶）。
   aarch64:
