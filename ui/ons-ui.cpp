@@ -151,13 +151,15 @@ struct Canvas {
     }
 
     /* 手绘三角：像素字体里没有 ‹ › 这类字形，画出来更稳。
-     * dir: 0 左 1 右 */
+     * dir: 0 尖朝左  1 尖朝右
+     * 形状是「中间最宽、两端收到 1px」—— 距离要按到中线的距离算，
+     * 按到端点的距离算会画成空心菱形。 */
     void triangle(int x, int y, int size, int dir, uint32_t col) {
         int half = size / 2;
         for (int j = 0; j < size; ++j) {
-            int dist = (j < half) ? j : size - 1 - j;
-            int len = half - dist;          /* 中间最宽，两端收窄 */
-            if (len <= 0) len = 1;
+            int dist = (j < half) ? (half - j) : (j - half + 1);
+            int len = half - dist + 1;
+            if (len <= 0) continue;
             if (dir == 0) fillRect(x + half - len, y + j, len, 1, col);
             else fillRect(x + half, y + j, len, 1, col);
         }
@@ -397,7 +399,7 @@ static void renderList(Canvas &cv, Font &f, const Config &c, const std::vector<G
     cv.strokeRoundRect(44, kListY, 552, kListH, 12, 2, color::borderSoft);
 
     if (games.empty()) {
-        f.draw(cv, "没找到游戏", 320, kListY + 70, fs::huge, color::textMute, 1);
+        f.draw(cv, "没找到游戏", 320, kListY + 70, fs::huge, color::textDim, 1);
         f.draw(cv, "把 ONS 游戏目录放到这里：", 320, kListY + 126, fs::small, color::textDim, 1);
         f.draw(cv, c.root, 320, kListY + 146, fs::big, color::cyan, 1);
         f.draw(cv, "一个游戏一个文件夹，里面要有 nscript.dat 或 arc.nsa",
@@ -451,6 +453,18 @@ static void renderList(Canvas &cv, Font &f, const Config &c, const std::vector<G
         }
     }
 
+    /* 版本锁：未适配的系统版本不许启动。
+     * 双屏输出要自己管 DRM master + DSI 双 CRTC，版本不对很可能黑屏，
+     * 与其让用户看到黑屏，不如先拦住 —— 这也跟 pinyin-loader 的做法一致。 */
+    if (!sys.compatible) {
+        cv.fillRoundRect(54, kListY + 6, 532, 56, 8, 0x4C1D24);
+        cv.strokeRoundRect(54, kListY + 6, 532, 56, 8, 2, color::red);
+        f.draw(cv, "! 系统 " + sys.version + " 尚未适配", 320, kListY + 14, fs::big,
+               color::red, 1);
+        f.draw(cv, "双屏输出已锁定，升级外挂包后再试", 320, kListY + 42, fs::small,
+               color::text, 1);
+    }
+
     /* 状态行 */
     f.draw(cv, "系统 " + sys.version, 48, kStatusY, fs::small,
            sys.compatible ? color::textMute : color::red);
@@ -460,9 +474,11 @@ static void renderList(Canvas &cv, Font &f, const Config &c, const std::vector<G
     f.draw(cv, "B 退出", 580, kStatusY, fs::small, color::textMute, 2);
 
     /* 三个按钮，各占一段，别挤在一起 */
-    cv.fillRoundRect(44, kBtnY, 172, kBtnH, 8, games.empty() ? color::panel : color::gold);
-    f.draw(cv, "[A] 启动", 130, kBtnY + 9, fs::big,
-           games.empty() ? color::textMute : color::ink, 1);
+    bool canPlay = !games.empty() && sys.compatible;
+    cv.fillRoundRect(44, kBtnY, 172, kBtnH, 8, canPlay ? color::gold : color::panel);
+    if (!canPlay) cv.strokeRoundRect(44, kBtnY, 172, kBtnH, 8, 2, color::borderSoft);
+    f.draw(cv, !sys.compatible ? "[A] 已锁定" : "[A] 启动", 130, kBtnY + 9, fs::big,
+           canPlay ? color::ink : color::textMute, 1);
 
     cv.fillRoundRect(224, kBtnY, 172, kBtnH, 8, color::panel);
     cv.strokeRoundRect(224, kBtnY, 172, kBtnH, 8, 2, color::blue);
@@ -520,20 +536,20 @@ static void renderLaunching(Canvas &cv, Font &f, const Game &g, const Config &c)
     cv.fillRoundRect(24, 24, 592, 432, 14, color::panel, 240);
     cv.strokeRoundRect(24, 24, 592, 432, 14, 2, color::gold);
 
-    f.draw(cv, "正在启动", 320, 128, fs::small, color::textDim, 1);
-    f.draw(cv, f.elide(g.name, fs::huge, 520), 320, 152, fs::huge, color::gold, 1);
-    f.draw(cv, f.elide(g.path, fs::small, 520), 320, 206, fs::small, color::textMute, 1);
+    f.draw(cv, "正在启动", 320, 148, fs::small, color::textDim, 1);
+    f.draw(cv, f.elide(g.name, fs::huge, 520), 320, 172, fs::huge, color::gold, 1);
+    f.draw(cv, f.elide(g.path, fs::small, 520), 320, 226, fs::small, color::textMute, 1);
 
     /* 装饰性进度条：引擎起来后画面就被它接管了，这里只是别让屏幕空着 */
-    int bw = 420, bx = 110, by = 250;
+    int bw = 420, bx = 110, by = 268;
     cv.fillRoundRect(bx, by, bw, 10, 5, color::panelDeep);
     cv.strokeRoundRect(bx, by, bw, 10, 5, 1, color::borderSoft);
     cv.fillRoundRect(bx, by, bw * 2 / 3, 10, 5, color::gold);
 
-    f.draw(cv, "编码 " + std::string(c.enc) + "    画面 " +
+    f.draw(cv, "编码 " + std::string(c.enc) + "   画面 " +
            (c.stretch ? std::string("拉伸") : std::string("等比")),
-           320, 286, fs::big, color::textDim, 1);
-    f.draw(cv, "首次进入大游戏可能要几秒", 320, 328, fs::small, color::textMute, 1);
+           320, 304, fs::big, color::textDim, 1);
+    f.draw(cv, "首次进入大游戏可能要几秒", 320, 346, fs::small, color::textMute, 1);
 }
 
 // ---------------------------------------------------------------- 输出
@@ -715,7 +731,7 @@ int main(int argc, char **argv) {
                     if (k == BTN_EAST || k == KEY_ESC) { quit = true; }
                     else if (k == BTN_NORTH || k == KEY_F1 || k == KEY_TAB) { page = 1; dirty = true; }
                     else if (k == BTN_SOUTH || k == KEY_ENTER) {
-                        if (!games.empty()) launch = true;
+                        if (!games.empty() && sys.compatible) launch = true;
                     } else if (k == KEY_UP || k == BTN_DPAD_UP || k == KEY_LEFT || k == BTN_DPAD_LEFT) {
                         if (sel > 0) { --sel; if (int(sel) < scroll) scroll = int(sel); dirty = true; }
                     } else if (k == KEY_DOWN || k == BTN_DPAD_DOWN || k == KEY_RIGHT || k == BTN_DPAD_RIGHT) {
