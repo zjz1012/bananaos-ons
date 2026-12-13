@@ -14,6 +14,53 @@ env:
   PIXEL_FONT_URL: https://raw.githubusercontent.com/zjz1012/BananaLinux/HEAD/ui/assets/rnds/fonts/fusion-pixel-12px-proportional-zh_hans.ttf
 
 jobs:
+  # ★ 复用验证：上游官方发布的 arm64 二进制能不能直接上机？不编译任何东西。
+  official:
+    name: 官方二进制复用验证
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 下载官方发布版
+        run: |
+          BASE=https://github.com/YuriSizuku/OnscripterYuri/releases/download/v0.7.7beta
+          curl -fsSL -o /tmp/ons-x64 "$BASE/onsyuri_v0.7.7beta_x64_linux"
+          curl -fsSL -o /tmp/ons-arm64 "$BASE/onsyuri_v0.7.7beta_arm64_linux"
+          chmod +x /tmp/ons-x64 && ls -lh /tmp/ons-*
+
+      - name: 官方 x64 跑中文 GBK 剧本（我们自编版就是死在这一步）
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-dejavu-core
+          mkdir -p t && cd t
+          cp /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf default.ttf
+          python3 -c 'import io; io.open("0.txt","wb").write(
+              ("*define\ngame\n*start\n这是一个中文测试，带标点符号。\n"
+               + "这一行很长：" + "测试"*120 + "\n"
+               + "wait 200\nend\n").encode("gbk"))'
+          set +e
+          timeout 30 env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
+            /tmp/ons-x64 --enc:gbk > official.log 2>&1
+          rc=$?
+          set -e
+          echo "官方 x64 exit=$rc"
+          head -30 official.log
+          if grep -qiE 'buffer overflow|overflow detected|stack smashing' official.log; then
+            echo "结论：官方版同样越界 —— 上游代码问题，与我们怎么编无关"
+          elif [ "$rc" != "0" ]; then
+            echo "结论：官方版退出码非 0，见日志"
+          else
+            echo "结论：官方版跑通 —— 可以直接复用，不必自编引擎"
+          fi
+
+      - name: 官方 arm64 能否上机（依赖 + GLIBC 上限）
+        run: |
+          F=/tmp/ons-arm64
+          file "$F"
+          echo "--- 动态依赖 ---"
+          readelf -d "$F" | grep NEEDED
+          echo "--- 最高 GLIBC（设备 2.34）---"
+          readelf --version-info "$F" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -3
+          echo "--- GLIBCXX（设备 3.4.21）---"
+          readelf --version-info "$F" | grep -oE 'GLIBCXX_[0-9.]+' | sort -uV | tail -3 || echo "(无)"
+
   # 像素风启动器：离屏渲染出效果图，不用上机就能看界面
   ui-preview:
     name: 界面预览 (320x240 -> PNG)
