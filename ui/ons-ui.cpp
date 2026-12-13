@@ -36,6 +36,17 @@
 #include <xf86drmMode.h>
 #endif
 
+// ---------------------------------------------------------------- 日志
+// 用户拿到的现场证据一直是"卡根那份 launch.log"，而 ui.log 在 ons 目录里，
+// 经常没被捞出来。所有日志除了走 stderr（freopen 到 ons/ui.log），
+// 再镜像一份到卡根 /roms/ons-ui.log —— 插电脑就能看见。
+static FILE *gCardLog = nullptr;
+#define LOGF(...)                                  \
+    do {                                           \
+        std::fprintf(stderr, __VA_ARGS__);          \
+        if (gCardLog) std::fprintf(gCardLog, __VA_ARGS__); \
+    } while (0)
+
 // ---------------------------------------------------------------- 配色
 namespace color {
 constexpr uint32_t bg          = 0x1E2233;
@@ -87,7 +98,7 @@ static constexpr long long kLongPressMs = 800;
 
 /* 二进制自己报版本。更新外挂时"文件存在"不等于"文件是新的"，
  * 屏幕和日志里能读到版本号，才不用在 PC 上猜时间戳。 */
-static constexpr const char *kUiVersion = "ons-ui 2026-12-13.6";
+static constexpr const char *kUiVersion = "ons-ui 2026-12-13.7";
 
 /* 字号只允许 12 的倍数：Fusion Pixel 是 12px 设计的像素字体，
  * 12/24/36 是整数倍放大，锐利；14/15/17/18 这类会糊。 */
@@ -323,11 +334,11 @@ static void logOtherInstances() {
         for (auto &ch : cmd) if (ch == '\0') ch = ' ';
         if (cmd.find("ons-ui") == std::string::npos && cmd.find("onsyuri") == std::string::npos)
             continue;
-        fprintf(stderr, "  还在跑的同名进程 pid=%d cmd=%s\n", pid, cmd.c_str());
+        LOGF("  还在跑的同名进程 pid=%d cmd=%s\n", pid, cmd.c_str());
         ++found;
     }
     closedir(d);
-    if (!found) fprintf(stderr, "  没有其它 ons 进程在跑\n");
+    if (!found) LOGF("  没有其它 ons 进程在跑\n");
 }
 #endif
 
@@ -685,25 +696,30 @@ int main(int argc, char **argv) {
     if (!std::freopen(uiLog.c_str(), "a", stderr)) {
         logWhere = "/tmp/ons-ui.log";
         if (!std::freopen(logWhere.c_str(), "a", stderr))
-            std::fprintf(stderr, "warn: ui.log 打不开（%s）\n", uiLog.c_str());
+            LOGF("warn: ui.log 打不开（%s）\n", uiLog.c_str());
     }
-    std::fprintf(stderr, "\n=== ons-ui start %lld (%s) ===\n",
+    /* 卡根镜像：用户每次只能捞到卡根那份日志，内容就写到这里 */
+    {
+        const char *cands[] = {"/roms/ons-ui.log", "/data/roms/ons-ui.log"};
+        for (auto c : cands) if ((gCardLog = std::fopen(c, "a")) != nullptr) break;
+    }
+    LOGF("\n=== ons-ui start %lld (%s) ===\n",
                  static_cast<long long>(std::time(nullptr)), kUiVersion);
-    std::fprintf(stderr, "exeDir=%s\ndataDir=%s\nlog=%s\n",
-                 exeDir(argc > 0 ? argv[0] : nullptr).c_str(),
-                 gDataDir.c_str(), logWhere.c_str());
+    LOGF("exeDir=%s\ndataDir=%s\nlog=%s\nmirror=%s\n",
+         exeDir(argc > 0 ? argv[0] : nullptr).c_str(),
+         gDataDir.c_str(), logWhere.c_str(), gCardLog ? "卡根已开" : "卡根未开");
 #endif
 
     Font font;
     const std::string fontPath = findFont();
     if (!font.load(fontPath)) {
-        std::fprintf(stderr, "FATAL: 字体加载失败: %s\n", fontPath.c_str());
-        std::fprintf(stderr, "  修法: 把 fusion-pixel-12px-proportional-zh_hans.ttf\n"
+        LOGF("FATAL: 字体加载失败: %s\n", fontPath.c_str());
+        LOGF("  修法: 把 fusion-pixel-12px-proportional-zh_hans.ttf\n"
                              "        放到 %s/assets/ 下面（要带 assets 这一层）\n",
                      gDataDir.c_str());
         return 2;
     }
-    std::fprintf(stderr, "font ok: %s\n", fontPath.c_str());
+    LOGF("font ok: %s\n", fontPath.c_str());
 
     /* ---- 离屏预览：CI 出效果图用 ---- */
     if (argc >= 3 && std::string(argv[1]) == "--preview") {
@@ -758,7 +774,7 @@ int main(int argc, char **argv) {
     SysInfo sys = querySys();
 
     /* ---- 手写一遍 DRM 初始化，退出时能把 CRTC 还回去 ---- */
-    fprintf(stderr, "euid=%d\n", int(geteuid()));
+    LOGF("euid=%d\n", int(geteuid()));
     logOtherInstances();
     int drmErrno0 = 0, drmErrno1 = 0;
     int drmFd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
@@ -769,7 +785,7 @@ int main(int argc, char **argv) {
     }
     if (drmFd < 0) {
         /* 打不开要能自证：errno + /dev/dri 实况 + 谁还开着它 */
-        fprintf(stderr, "FATAL: 两个 card 都打不开 card0=%s card1=%s\n",
+        LOGF("FATAL: 两个 card 都打不开 card0=%s card1=%s\n",
                 strerror(drmErrno0), strerror(drmErrno1));
         if (DIR *dd = opendir("/dev/dri")) {
             while (auto *e = readdir(dd)) {
@@ -777,17 +793,17 @@ int main(int argc, char **argv) {
                 std::string p = std::string("/dev/dri/") + e->d_name;
                 struct stat sb;
                 if (stat(p.c_str(), &sb) == 0)
-                    fprintf(stderr, "  /dev/dri/%s mode=%04o\n", e->d_name,
+                    LOGF("  /dev/dri/%s mode=%04o\n", e->d_name,
                             unsigned(sb.st_mode & 07777));
             }
             closedir(dd);
         } else {
-            fprintf(stderr, "  /dev/dri 打不开: %s\n", strerror(errno));
+            LOGF("  /dev/dri 打不开: %s\n", strerror(errno));
         }
         return 1;
     }
     int masterRc = drmSetMaster(drmFd);
-    fprintf(stderr, "drm fd=%d setMaster=%d%s%s\n", drmFd, masterRc,
+    LOGF("drm fd=%d setMaster=%d%s%s\n", drmFd, masterRc,
             masterRc ? " " : "", masterRc ? strerror(errno) : "");
 
     /* 接管**所有** connected 的 connector：这台机器是上下双屏（DSI 74/76，
@@ -819,16 +835,16 @@ int main(int argc, char **argv) {
 
     drmModeRes *res = drmModeGetResources(drmFd);
     if (!res) {
-        fprintf(stderr, "FATAL: drmModeGetResources: %s\n", strerror(errno));
+        LOGF("FATAL: drmModeGetResources: %s\n", strerror(errno));
         logOtherInstances();
         return 1;
     }
-    fprintf(stderr, "connectors=%d crtcs=%d\n", res->count_connectors, res->count_crtcs);
+    LOGF("connectors=%d crtcs=%d\n", res->count_connectors, res->count_crtcs);
 
     for (int i = 0; i < res->count_connectors; ++i) {
         drmModeConnector *c = drmModeGetConnector(drmFd, res->connectors[i]);
         if (!c) continue;
-        fprintf(stderr, "  conn id=%u type=%d %s modes=%d  first=%dx%d\n",
+        LOGF("  conn id=%u type=%d %s modes=%d  first=%dx%d\n",
                 c->connector_id, c->connector_type,
                 c->connection == DRM_MODE_CONNECTED ? "CONNECTED" : "disconnected",
                 c->count_modes,
@@ -851,7 +867,7 @@ int main(int argc, char **argv) {
             }
         }
         if (!crtcId) {
-            fprintf(stderr, "    跳过：没有可用 crtc\n");
+            LOGF("    跳过：没有可用 crtc\n");
             drmModeFreeConnector(c);
             continue;
         }
@@ -867,21 +883,21 @@ int main(int argc, char **argv) {
         s.dumb.height = s.mode.vdisplay;
         s.dumb.bpp = 32;
         if (drmIoctl(drmFd, DRM_IOCTL_MODE_CREATE_DUMB, &s.dumb) < 0) {
-            fprintf(stderr, "    FATAL: CREATE_DUMB(%ux%u): %s\n",
+            LOGF("    FATAL: CREATE_DUMB(%ux%u): %s\n",
                     s.dumb.width, s.dumb.height, strerror(errno));
             releaseScreen(s);
             continue;
         }
         if (drmModeAddFB(drmFd, s.dumb.width, s.dumb.height, 24, 32,
                          s.dumb.pitch, s.dumb.handle, &s.fbId)) {
-            fprintf(stderr, "    FATAL: AddFB: %s\n", strerror(errno));
+            LOGF("    FATAL: AddFB: %s\n", strerror(errno));
             releaseScreen(s);
             continue;
         }
         drm_mode_map_dumb mreq{};
         mreq.handle = s.dumb.handle;
         if (drmIoctl(drmFd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0) {
-            fprintf(stderr, "    FATAL: MAP_DUMB: %s\n", strerror(errno));
+            LOGF("    FATAL: MAP_DUMB: %s\n", strerror(errno));
             releaseScreen(s);
             continue;
         }
@@ -889,12 +905,12 @@ int main(int argc, char **argv) {
         void *m = mmap(nullptr, s.dumb.size, PROT_READ | PROT_WRITE,
                        MAP_SHARED, drmFd, mreq.offset);
         if (m == MAP_FAILED) {
-            fprintf(stderr, "    FATAL: mmap(%u): %s\n", s.dumb.size, strerror(errno));
+            LOGF("    FATAL: mmap(%u): %s\n", s.dumb.size, strerror(errno));
             releaseScreen(s);
             continue;
         }
         s.map = static_cast<uint8_t *>(m);
-        fprintf(stderr, "  接管 crtc %u %ux%u pitch=%u saved=%s\n",
+        LOGF("  接管 crtc %u %ux%u pitch=%u saved=%s\n",
                 s.crtcId, s.dumb.width, s.dumb.height, s.dumb.pitch,
                 s.saved ? "yes" : "no");
         screens.push_back(s);
@@ -902,7 +918,7 @@ int main(int argc, char **argv) {
     drmModeFreeResources(res);
 
     if (screens.empty()) {
-        fprintf(stderr, "FATAL: 没有一个能用的屏幕（connector / crtc / dumb 全失败）\n");
+        LOGF("FATAL: 没有一个能用的屏幕（connector / crtc / dumb 全失败）\n");
         return 3;
     }
 
@@ -914,7 +930,7 @@ int main(int argc, char **argv) {
     {
         drmVersion *ver = drmGetVersion(drmFd);
         if (ver) {
-            fprintf(stderr, "drm 驱动=%s %d.%d.%d\n", ver->name,
+            LOGF("drm 驱动=%s %d.%d.%d\n", ver->name,
                     ver->version_major, ver->version_minor, ver->version_patchlevel);
             drmFreeVersion(ver);
         }
@@ -922,7 +938,7 @@ int main(int argc, char **argv) {
 
     for (auto &s : screens) {
         drmModePlaneRes *pr = drmModeGetPlaneResources(drmFd);
-        if (!pr) { fprintf(stderr, "  读不到 plane 列表: %s\n", strerror(errno)); break; }
+        if (!pr) { LOGF("  读不到 plane 列表: %s\n", strerror(errno)); break; }
         for (uint32_t i = 0; i < pr->count_planes; ++i) {
             drmModePlane *p = drmModeGetPlane(drmFd, pr->planes[i]);
             if (!p) continue;
@@ -941,7 +957,7 @@ int main(int argc, char **argv) {
                 }
                 drmModeFreeObjectProperties(props);
             }
-            fprintf(stderr, "  plane %u crtc=%u fb=%u type=%d(%s)\n",
+            LOGF("  plane %u crtc=%u fb=%u type=%d(%s)\n",
                     p->plane_id, p->crtc_id, p->fb_id, ptype,
                     ptype == 1 ? "primary" : ptype == 0 ? "overlay" : ptype == 2 ? "cursor" : "?");
 
@@ -950,7 +966,7 @@ int main(int argc, char **argv) {
             if (ptype != 1 && p->fb_id != 0) {
                 int rc = drmModeSetPlane(drmFd, p->plane_id, s.crtcId, 0, 0,
                                          0, 0, 0, 0, 0, 0, 0, 0);
-                fprintf(stderr, "    关掉这层非主 plane: rc=%d %s\n", rc, rc ? strerror(errno) : "ok");
+                LOGF("    关掉这层非主 plane: rc=%d %s\n", rc, rc ? strerror(errno) : "ok");
             }
             drmModeFreePlane(p);
         }
@@ -982,7 +998,7 @@ int main(int argc, char **argv) {
                     if (strncmp(buf, "/dev/dri/", 9) == 0) { hasDri = true; break; }
                 }
                 closedir(fd);
-                if (hasDri) fprintf(stderr, "  开着 DRM 的进程: %s (pid %s)\n", comm, e->d_name);
+                if (hasDri) LOGF("  开着 DRM 的进程: %s (pid %s)\n", comm, e->d_name);
             }
             closedir(pd);
         }
@@ -1006,13 +1022,13 @@ int main(int argc, char **argv) {
             } else if (!s.warned) {
                 /* SetCrtc 一直失败时屏幕永远不更新，看起来就像闪退 —— 报一次别刷屏 */
                 s.warned = true;
-                fprintf(stderr, "WARN: SetCrtc(crtc %u conn %u) failed: %s\n",
+                LOGF("WARN: SetCrtc(crtc %u conn %u) failed: %s\n",
                         s.crtcId, s.conn->connector_id, strerror(errno));
                 /* 典型原因：别人还握着 DRM master。抢一次再试（net-boost 同款） */
                 if (drmSetMaster(drmFd) == 0) {
                     rc = drmModeSetCrtc(drmFd, s.crtcId, s.fbId, 0, 0,
                                         &s.conn->connector_id, 1, &s.mode);
-                    fprintf(stderr, "  抢到 master 后重试 SetCrtc: rc=%d %s\n",
+                    LOGF("  抢到 master 后重试 SetCrtc: rc=%d %s\n",
                             rc, rc ? strerror(errno) : "ok");
                     s.setRc = rc;
                 }
@@ -1042,7 +1058,7 @@ int main(int argc, char **argv) {
         blit();
         usleep(400000);
         cv = Canvas();
-        fprintf(stderr, "自检：已推一屏品红 400ms\n");
+        LOGF("自检：已推一屏品红 400ms\n");
     }
 
     /* ---- 输入：不认 A/B 键码，只认"按了多久" ----
@@ -1085,12 +1101,12 @@ int main(int argc, char **argv) {
                   has(KEY_ENTER))) { close(fd); continue; }
             char nm[64] = "";
             ioctl(fd, EVIOCGNAME(sizeof nm), nm);
-            fprintf(stderr, "  input %s \"%s\"\n", path.c_str(), nm);
+            LOGF("  input %s \"%s\"\n", path.c_str(), nm);
             inFds.push_back(EvDev{fd, path});
         }
         closedir(d);
     }
-    fprintf(stderr, "输入设备 %d 个\n", int(inFds.size()));
+    LOGF("输入设备 %d 个\n", int(inFds.size()));
 
     std::vector<Game> games = scanGames(cfg);
     size_t sel = 0;
@@ -1129,7 +1145,7 @@ int main(int argc, char **argv) {
             games = scanGames(cfg);
             scroll = 0;
             clampSel();
-            fprintf(stderr, "切换游戏目录：%s → %d 个游戏\n", cfg.root.c_str(), int(games.size()));
+            LOGF("切换游戏目录：%s → %d 个游戏\n", cfg.root.c_str(), int(games.size()));
         }
         dirty = true;
     };
@@ -1171,8 +1187,8 @@ int main(int argc, char **argv) {
         else quit = true;
     };
 
-    fprintf(stderr, "%s\n", kUiVersion);
-    fprintf(stderr, "--- 进入主循环：games=%d 屏数=%d ---\n",
+    LOGF("%s\n", kUiVersion);
+    LOGF("--- 进入主循环：games=%d 屏数=%d ---\n",
             int(games.size()), int(screens.size()));
 
     bool probed = false;
@@ -1192,7 +1208,7 @@ int main(int argc, char **argv) {
                     usleep(round == 0 ? 300000 : 900000);
                     for (auto &s : screens) {
                         drmModeCrtc *now = drmModeGetCrtc(drmFd, s.crtcId);
-                        fprintf(stderr, "  回读#%d crtc %u: 挂着的 fb=%u 我们=%u %s"
+                        LOGF("  回读#%d crtc %u: 挂着的 fb=%u 我们=%u %s"
                                         "（SetCrtc rc=%d %s）\n",
                                 round + 1, s.crtcId, now ? now->buffer_id : 0u, s.fbId,
                                 (now && now->buffer_id == s.fbId) ? "是我们的" : "被别人顶掉了",
@@ -1243,7 +1259,7 @@ int main(int argc, char **argv) {
         if (launch && !games.empty() && sel < games.size()) {
             launch = false;
             const Game &g = games[sel];
-            fprintf(stderr, "启动：%s（编码 %s）\n", g.name.c_str(),
+            LOGF("启动：%s（编码 %s）\n", g.name.c_str(),
                     (g.hasEnc ? g.enc : cfg.enc).c_str());
 
             Canvas lv;
@@ -1262,9 +1278,9 @@ int main(int argc, char **argv) {
                               " BANANA_BOTTOM_HUD=" + std::string(cfg.bottomHud ? "1" : "0") +
                               " \"" + engine + "\" " + encArg +
                               " \"" + g.path + "\" >\"" + dataPath("last-run.log") + "\" 2>&1";
-            fprintf(stderr, "执行：%s\n", cmd.c_str());
+            LOGF("执行：%s\n", cmd.c_str());
             int rc = ::system(cmd.c_str());
-            fprintf(stderr, "onsyuri exited with %d\n", WEXITSTATUS(rc));
+            LOGF("onsyuri exited with %d\n", WEXITSTATUS(rc));
 
             /* 回来之后重新拿 DRM 画列表 —— M0 先直接重启自己最简单可靠 */
             ::system("sync");
@@ -1273,7 +1289,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    fprintf(stderr, "退出：key=%d 按住 %lldms page=%d\n", lastKey, lastHeld, page);
+    LOGF("退出：key=%d 按住 %lldms page=%d\n", lastKey, lastHeld, page);
     restore();
     drmDropMaster(drmFd);
     close(drmFd);

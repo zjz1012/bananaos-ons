@@ -79,10 +79,23 @@ fi
 # 日志优先写在 ons 自己的目录下：/data/ons 可能被别的东西占着，写不进去
 [ -n "$ONS_ROOT" ] && [ -d "$ONS_ROOT" ] && LOG="$ONS_ROOT/launch.log"
 
+# ★ 必须先验证这个路径真的能写。
+#   sh 里 `"$UI" >> "$LOG"` 一旦打不开重定向，**命令根本不会被创建/执行**，
+#   而且退出码直接变成 1 —— 表现就是「启动器闪退、日志零输出」，
+#   实际上 UI 连进程都没起过。这个坑连踩三轮，所以这里是硬校验。
+if ! { : >> "$LOG"; } 2>/dev/null; then
+    LOG="$CARDLOG"
+    LOGFALLBACK=yes
+fi
+if ! { : >> "$LOG"; } 2>/dev/null; then
+    LOG=/dev/null
+fi
+
 UI=${ONS_ROOT:-/data/ons}/ons-ui
 ENGINE=${ONS_ROOT:-/data/ons}/onsyuri
 ASSET_ROOT=${ONS_ROOT:-/data/ons}
 
+log "LOG=$LOG  CARDLOG=$CARDLOG"
 log "--- 基本检查 ---"
 log "UI=$UI  exists=$([ -f "$UI" ] && echo yes || echo NO)"
 log "ENGINE=$ENGINE  exists=$([ -f "$ENGINE" ] && echo yes || echo NO)"
@@ -116,8 +129,14 @@ fi
 
 # 引擎输出单独落一份，界面闪退时能分开看是界面挂了还是引擎挂了
 # stderr 另外再接一份到卡日志：万一 ui.log 打不开，这里还有字可看
-"$UI" >> "$LOG" 2>> "$CARDLOG"
+# 重定向单独做：万一失败，能明确写一句，而不是伪装成「启动器闪退」
+{
+    "$UI" >> "$LOG"
+} 2>> "$CARDLOG"
 rc=$?
+if [ "$rc" = 1 ] && [ ! -s "$LOG" ] && [ ! -f "${ONS_ROOT:-/data/ons}/ui.log" ]; then
+    log "注意：rc=1 且没有任何输出 —— 大概率还是日志重定向没打开（LOG=$LOG）"
+fi
 log "ons-ui exit rc=$rc"
 # 把启动器自己的日志也抄到卡上，闪退原因就在里面
 for f in "${ONS_ROOT:-/data/ons}/ui.log" /data/ons/ui.log /tmp/ons-ui.log; do
