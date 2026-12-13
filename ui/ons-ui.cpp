@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 #include <fstream>
@@ -295,8 +296,13 @@ static SysInfo querySys() {
                (s.version.back() == '\r' || s.version.back() == '\n' || s.version.back() == ' '))
             s.version.pop_back();
     }
-    /* 双屏输出依赖 DSI 双 panel + libdrm，0.6.x 起稳定；未适配的大版本先锁住 */
-    s.compatible = (s.version.rfind("0.6.", 0) == 0 || s.version.rfind("0.7.", 0) == 0);
+    /* 双屏输出依赖 DSI 双 panel + libdrm，0.6.x 起稳定。
+     * 注意：读不到版本时**不能**当成不兼容 —— 那会把 [A] 锁死，
+     * 用户看到红条却完全不知道为什么点不动。未知就放行。 */
+    if (s.version == "未知")
+        s.compatible = true;
+    else
+        s.compatible = (s.version.rfind("0.6.", 0) == 0 || s.version.rfind("0.7.", 0) == 0);
     return s;
 }
 
@@ -566,11 +572,26 @@ static void savePPM(const Canvas &cv, const std::string &path) {
 
 // ---------------------------------------------------------------- main
 int main(int argc, char **argv) {
+#ifndef PREVIEW_ONLY
+    /* Ports 起的进程看不到 stdout/stderr，闪退就等于什么都没留下。
+     * 先把 stderr 落盘：后面每一步失败都能追到原因。
+     * 用追加模式 —— execv 重启自己时不会把上一次的现场抹掉。 */
+    ::mkdir("/data/ons", 0755);
+    if (!std::freopen("/data/ons/ui.log", "a", stderr))
+        std::fprintf(stderr, "warn: can not open /data/ons/ui.log\n");
+    std::fprintf(stderr, "\n=== ons-ui start %lld ===\n",
+                 static_cast<long long>(std::time(nullptr)));
+#endif
+
     Font font;
-    if (!font.load(findFont())) {
-        fprintf(stderr, "Failed to load font\n");
-        return 1;
+    const std::string fontPath = findFont();
+    if (!font.load(fontPath)) {
+        std::fprintf(stderr, "FATAL: 字体加载失败: %s\n", fontPath.c_str());
+        std::fprintf(stderr, "  修法: 把 fusion-pixel-12px-proportional-zh_hans.ttf\n"
+                             "        放到 /data/ons/assets/ 下面（要带 assets 这一层）\n");
+        return 2;
     }
+    std::fprintf(stderr, "font ok: %s\n", fontPath.c_str());
 
     /* ---- 离屏预览：CI 出效果图用 ---- */
     if (argc >= 3 && std::string(argv[1]) == "--preview") {
@@ -628,14 +649,24 @@ int main(int argc, char **argv) {
     int drmFd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
     if (drmFd < 0) drmFd = open("/dev/dri/card1", O_RDWR | O_CLOEXEC);
     if (drmFd < 0) { fprintf(stderr, "no drm device\n"); return 1; }
-    drmSetMaster(drmFd);
+    int masterRc = drmSetMaster(drmFd);
+    fprintf(stderr, "drm fd=%d setMaster=%d\n", drmFd, masterRc);
 
     drmModeRes *res = drmModeGetResources(drmFd);
+    fprintf(stderr, "connectors=%d\n", res ? res->count_connectors : -1);
     drmModeConnector *conn = nullptr;
     for (int i = 0; res && i < res->count_connectors; ++i) {
         drmModeConnector *c = drmModeGetConnector(drmFd, res->connectors[i]);
-        if (c && c->connection == DRM_MODE_CONNECTED && c->count_modes > 0) { conn = c; break; }
-        if (c) drmModeFreeConnector(c);
+        if (c) {
+            fprintf(stderr, "  conn id=%u type=%d %s modes=%d  first=%dx%d\n",
+                    c->connector_id, c->connector_type,
+                    c->connection == DRM_MODE_CONNECTED ? "CONNECTED" : "disconnected",
+                    c->count_modes,
+                    c->count_modes ? c->modes[0].hdisplay : 0,
+                    c->count_modes ? c->modes[0].vdisplay : 0);
+        }
+        if (c && c->connection == DRM_MODE_CONNECTED && c->count_modes > 0 && !conn) conn = c;
+        else if (c) drmModeFreeConnector(c);
     }
     if (!conn) { fprintf(stderr, "no connector\n"); return 1; }
 

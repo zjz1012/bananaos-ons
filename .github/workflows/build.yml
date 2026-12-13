@@ -268,6 +268,20 @@ jobs:
           file /tmp/ons-ui
           aarch64-linux-gnu-readelf -d /tmp/ons-ui | grep NEEDED || true
 
+      - name: 备像素字体（启动器必需，缺了会直接退出）
+        run: |
+          FONT=fusion-pixel-12px-proportional-zh_hans.ttf
+          URL="https://raw.githubusercontent.com/zjz1012/BananaLinux/HEAD/ui/assets/rnds/fonts/$FONT"
+          mkdir -p dist/assets
+          curl -fsSL -o "dist/assets/$FONT" "$URL"
+          # 硬校验：大小 + TrueType 魔数，防止 404 页面被当成字体打进去
+          SZ=$(stat -c%s "dist/assets/$FONT")
+          HEAD=$(head -c 4 "dist/assets/$FONT" | od -An -tx1 | tr -d ' \n')
+          echo "font size=$SZ head=$HEAD"
+          test "$SZ" -gt 3000000 || { echo "FAIL: 字体太小，可能下到了错误内容"; exit 1; }
+          test "$HEAD" = "00010000" -o "$HEAD" = "4f54544f" || { echo "FAIL: 不是 TTF/OTF"; exit 1; }
+          ls -lh dist/assets/
+
       - name: 命名 + 上传
         run: |
           mkdir -p dist
@@ -292,7 +306,13 @@ jobs:
           mv /tmp/stage/ons/onsyuri_aarch64_bananaos /tmp/stage/ons/onsyuri
           cp "ports/ONS模拟器.sh" /tmp/stage/ons/
           cp "ports/README.txt" /tmp/stage/ons/
+          cp -r dist/assets /tmp/stage/ons/assets
+          mkdir -p /tmp/stage/ons/save
           cd /tmp/stage && zip -qr9 /tmp/ons-loader-full.zip ons
+          # 打包自检：这三样少一个，设备上就是闪退
+          for f in ons/ons-ui ons/onsyuri ons/assets/fusion-pixel-12px-proportional-zh_hans.ttf; do
+            test -f "$f" || { echo "FAIL: 包里缺 $f"; exit 1; }
+          done
           unzip -l /tmp/ons-loader-full.zip
           ls -lh /tmp/ons-loader-full.zip
 
