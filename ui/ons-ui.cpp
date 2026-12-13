@@ -402,7 +402,7 @@ static void renderList(Canvas &cv, Font &f, const Config &c, const std::vector<G
         f.draw(cv, "没找到游戏", 320, kListY + 70, fs::huge, color::textDim, 1);
         f.draw(cv, "把 ONS 游戏目录放到这里：", 320, kListY + 126, fs::small, color::textDim, 1);
         f.draw(cv, c.root, 320, kListY + 146, fs::big, color::cyan, 1);
-        f.draw(cv, "一个游戏一个文件夹，里面要有 nscript.dat 或 arc.nsa",
+        f.draw(cv, "一个游戏一个文件夹，里面要有 0.txt / nscript.dat / arc.nsa",
                320, kListY + 184, fs::small, color::textMute, 1);
     } else {
         for (int row = 0; row < kRows; ++row) {
