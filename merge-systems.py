@@ -14,7 +14,16 @@ ONS_BLOCK = [
     "folder = ons\n",
     "ext = dat txt nt2 nt3 ons\n",
     "run = /usr/libexec/banana/run-retroarch onsyuri %ROM%\n",
-    "perf = balanced\n",
+    # perf = BananaOS 的 CPU 频率档（banana-perf 实现），不写真名会默认走
+    # 图像/PSX 那类"随时能省电"的档，ONS 会明显发涩：
+    #   balanced    schedutil 到顶频、无下限 —— 帧间空闲时核会掉到 408~600MHz，
+    #               下一帧 1280x720 的软件合成从 400MHz 起步，直接错过刷新
+    #   steady      schedutil + 1104MHz 下限（BananaOS 给 PSX/街机用的就是它，
+    #               理由写在 banana-perf 里："RetroArch 两帧交换时会睡着"）
+    #   performance 钉死最高频，GPU 也是 performance —— 最稳，功耗/发热最高
+    # ONS 是纯 CPU 软件合成 720p，比 PSX 更吃持续算力，先给 performance；
+    # 想要省电、确认够用后换成 steady。
+    "perf = performance\n",
     "always = yes\n",
 ]
 
