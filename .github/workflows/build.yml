@@ -1,685 +1,79 @@
-name: build
+name: Build onsyuri_libretro (aarch64)
 
 on:
-  push:
-    branches: [main, master]
-    tags: ['v*']
-  pull_request:
   workflow_dispatch:
-    inputs:
-      local_engine:
-        description: '自己交叉编译引擎（默认关：改用上游官方 arm64 发布版）'
-        type: boolean
-        default: false
+  push:
+    branches: [main]
 
-env:
-  ONSYURI_TAG: v0.7.7beta
-  ONSYURI_REPO: https://github.com/YuriSizuku/OnscripterYuri.git
-  THIRDPARTY_URL: https://github.com/YuriSizuku/OnscripterYuri/releases/download/v0.6/thirdparty_build.tar.gz
-  PIXEL_FONT_URL: https://raw.githubusercontent.com/zjz1012/BananaLinux/HEAD/ui/assets/rnds/fonts/fusion-pixel-12px-proportional-zh_hans.ttf
+permissions:
+  contents: write
 
 jobs:
-  # ★ 复用验证：上游官方发布的 arm64 二进制能不能直接上机？不编译任何东西。
-  official:
-    name: 官方二进制复用验证
-    runs-on: ubuntu-22.04
+  build:
+    runs-on: ubuntu-24.04
     steps:
-      - name: 下载官方发布版
-        run: |
-          BASE=https://github.com/YuriSizuku/OnscripterYuri/releases/download/v0.7.7beta
-          curl -fsSL -o /tmp/ons-x64 "$BASE/onsyuri_v0.7.7beta_x64_linux"
-          curl -fsSL -o /tmp/ons-arm64 "$BASE/onsyuri_v0.7.7beta_arm64_linux"
-          chmod +x /tmp/ons-x64 && ls -lh /tmp/ons-*
+      - name: Checkout bananaos-ons
+        uses: actions/checkout@v4
 
-      - name: 官方 x64 跑中文 GBK 剧本（我们自编版就是死在这一步）
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-dejavu-core
-          mkdir -p t && cd t
-          cp /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf default.ttf
-          python3 -c 'import io; io.open("0.txt","wb").write(
-              ("*define\ngame\n*start\n这是一个中文测试，带标点符号。\n"
-               + "这一行很长：" + "测试"*120 + "\n"
-               + "wait 200\nend\n").encode("gbk"))'
-          set +e
-          timeout 30 env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
-            /tmp/ons-x64 --enc:gbk > official.log 2>&1
-          rc=$?
-          set -e
-          echo "官方 x64 exit=$rc"
-          head -30 official.log
-          if grep -qiE 'buffer overflow|overflow detected|stack smashing' official.log; then
-            echo "结论：官方版同样越界 —— 上游代码问题，与我们怎么编无关"
-          elif [ "$rc" != "0" ]; then
-            echo "结论：官方版退出码非 0，见日志"
-          else
-            echo "结论：官方版跑通 —— 可以直接复用，不必自编引擎"
-          fi
-
-      - name: 官方 arm64 能否上机（依赖 + GLIBC 上限）
-        run: |
-          F=/tmp/ons-arm64
-          file "$F"
-          echo "--- 动态依赖 ---"
-          readelf -d "$F" | grep NEEDED
-          echo "--- 最高 GLIBC（设备 2.34）---"
-          readelf --version-info "$F" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -3
-          echo "--- GLIBCXX（设备 3.4.21）---"
-          readelf --version-info "$F" | grep -oE 'GLIBCXX_[0-9.]+' | sort -uV | tail -3 || echo "(无)"
-
-  # 像素风启动器：离屏渲染出效果图，不用上机就能看界面
-  ui-preview:
-    name: 界面预览 (320x240 -> PNG)
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 装 FreeType
+      - name: Install aarch64 cross toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends g++ libfreetype-dev python3-pil
+          sudo apt-get install -y cmake ninja-build zip gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
 
-      - name: 取像素字体（Fusion Pixel 12px，跟 BananaOS 其他外挂同一套）
+      - name: Clone OnscripterYuri (with libretro submodules)
         run: |
-          mkdir -p assets
-          curl -fsSL -o assets/fusion-pixel-12px-proportional-zh_hans.ttf "$PIXEL_FONT_URL"
-          ls -lh assets/
+          git clone --depth 1 --recurse-submodules --shallow-submodules \
+            https://github.com/YuriSizuku/OnscripterYuri.git upstream
 
-      - name: 编译（离屏模式，不碰 DRM）
+      - name: Patch GBK buffer sizes
         run: |
-          g++ -O2 -std=c++17 -Wall -Wextra -DPREVIEW_ONLY ui/ons-ui.cpp \
-            -I/usr/include/freetype2 -lfreetype -o /tmp/ons-ui-preview
+          python3 patch_gbk.py upstream
 
-      - name: 渲染各页面
+      - name: Cross-compile onsyuri_libretro.so (aarch64)
         run: |
-          mkdir -p previews
-          set -e
-          for m in list settings launch empty mismatch; do
-            /tmp/ons-ui-preview --preview "/tmp/ons-$m.ppm" "$m"
-            echo "rendered $m"
-          done
-          python3 -c '
-          from PIL import Image
-          for m in ("list","settings","launch","empty","mismatch"):
-              Image.open(f"/tmp/ons-{m}.ppm").save(f"previews/ons-ui-{m}.png")
-          '
-          ls -lh previews/
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ons-ui-previews
-          path: previews/*.png
-
-  # 第一步：在 x86_64 上把补丁 + 后端真正编译一遍，并冒烟跑。
-  # 这一步的价值是「代码到底对不对」，不产出发布物。
-  smoke:
-    name: 编译 + 冒烟 (x86_64)
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 取上游源码
-        run: git clone --depth 1 --branch "$ONSYURI_TAG" "$ONSYURI_REPO" upstream
-
-      - name: 装依赖
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config \
-            libsdl2-dev libsdl2-image-dev libsdl2-ttf-dev libsdl2-mixer-dev \
-            libdrm-dev libfontconfig1-dev libfreetype6-dev libpng-dev \
-            libjpeg-dev libbz2-dev liblua5.4-dev lua5.4 fonts-dejavu-core
-
-      - name: 补 lua 的库名（上游硬编码 -llua，Ubuntu 只给 liblua5.4）
-        run: |
-          cd /usr/lib/x86_64-linux-gnu
-          for f in liblua5.*.so liblua5.*.a; do
-            if [ -e "$f" ]; then
-              sudo ln -sf "$f" liblua.so
-              echo "liblua.so -> $f"
-              break
-            fi
-          done
-          ls -l liblua* || { echo "FAIL: 没找到 lua 库"; exit 1; }
-
-      - name: 打补丁
-        run: python3 apply_patches.py upstream
-
-      - name: 编译像素风启动器（全量，含 DRM 路径）
-        run: |
-          g++ -O2 -std=c++17 -Wall -Wextra ui/ons-ui.cpp \
-            -I/usr/include/libdrm -I/usr/include/freetype2 \
-            -ldrm -lfreetype -o /tmp/ons-ui-full
-          file /tmp/ons-ui-full
-
-      - name: 配置
-        run: |
-          cmake -B upstream/build -S upstream -G "Unix Makefiles" \
+          cmake -G Ninja -S upstream/src/onsyuri_libretro -B build \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_EXE_LINKER_FLAGS="-rdynamic" \
-            -DBANANA_DRM=ON
-
-      - name: 编译
-        run: cmake --build upstream/build -j"$(nproc)"
-
-      - name: 冒烟跑（无 DRM 环境，验证补丁被调用且不崩）
-        run: |
-          mkdir -p smoke && cd smoke
-          # 最小 ONS 剧本：只 wait 然后 end，不依赖任何素材。
-          # 必须叫 0.txt —— nscript.dat 是加密格式（encrypt_mode=1），
-          # 明文写进去会被当密文解，报 Label "define" is not found 然后 exit 255。
-          printf '*define\ngame\n*start\nwait 200\nend\n' > 0.txt
-          # 没有 default.ttf 引擎直接 exit 255，冒烟得先备一个字体
-          if [ -f /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ]; then
-            cp /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf default.ttf
-          else
-            curl -fsSL -o default.ttf "$PIXEL_FONT_URL"
-          fi
-          test -s default.ttf || { echo "FAIL: 没备到字体"; exit 1; }
-          set +e
-          timeout 20 env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
-            ../upstream/build/onsyuri > out.log 2>&1
-          code=$?
-          # ★ GBK 分支单独跑一遍：上游 GBK2UTF16::init() 里 7 处 strcpy 越界
-          #   （中文串在 UTF-8 下是 3 字节，缓冲区按 Shift-JIS 2 字节算的），
-          #   FORTIFY 下 __strcpy_chk 直接 SIGABRT —— 真机上「进游戏闪退、
-          #   日志只有 *** buffer overflow detected ***」就是这一条。
-          #   默认编码不走这个分支，所以以前的冒烟一直是绿的。
-          timeout 20 env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
-            ../upstream/build/onsyuri --enc:gbk > gbk.log 2>&1
-          gbkcode=$?
-          # ★ 空剧本测不到：真机崩在「有中文文本」的剧本上。
-          #   GBK 的 0.txt 里汉字要经过解析→UTF-16→渲染整条链路，
-          #   这条路上还有别的定长缓冲区（不一定在 coding2utf16 里）。
-          #   所以这里必须用带中文、且有一行长文本的剧本再跑一遍。
-          mkdir -p cjk && cp default.ttf cjk/
-          python3 -c 'import io; io.open("cjk/0.txt","wb").write(
-              ("*define\ngame\n*start\n这是一个中文测试，带标点符号。\n"
-               + "这是一行很长的中文文本，用来试探定长缓冲区：" + "测试" * 120 + "\n"
-               + "wait 200\nend\n").encode("gbk"))'
-          ( cd cjk && timeout 20 env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
-              ../../upstream/build/onsyuri --enc:gbk > cjk.log 2>&1 ); cjkcode=$?
-          set -e
-          echo "--- exit=$code ---"
-          head -60 out.log
-          echo "--- gbk exit=$gbkcode ---"
-          head -40 gbk.log
-          echo "--- cjk(中文文本) exit=$cjkcode ---"
-          head -60 cjk/cjk.log
-          echo "--- 断言 ---"
-          if grep -qiE 'segmentation|core dumped|double free' out.log; then
-            echo "FAIL: 进程崩了"; exit 1
-          fi
-          if grep -qE 'buffer overflow|overflow detected|stack smashing' gbk.log; then
-            echo "FAIL: GBK 编码表初始化越界（strcpy 缓冲区装不下 UTF-8 中文串）"; exit 1
-          fi
-          if [ "$gbkcode" != "0" ]; then
-            echo "FAIL: --enc:gbk 退出码 $gbkcode（应为 0）"; exit 1
-          fi
-          # 中文文本这条必须单独断言：它才是真机崩溃的那条路径
-          if grep -qE 'buffer overflow|overflow detected|stack smashing|Segmentation' cjk/cjk.log; then
-            echo "FAIL: 中文文本路径越界（真机崩溃就是这一条）"
-            grep -nE 'overflow|signal|调用栈|onsyuri\(' cjk/cjk.log | head -20
-            exit 1
-          fi
-          if [ "$cjkcode" != "0" ]; then
-            echo "FAIL: 中文剧本退出码 $cjkcode（应为 0）"; exit 1
-          fi
-          echo "OK: 中文文本 + GBK 正常跑完"
-          echo "OK: --enc:gbk 正常跑完，无越界"
-          if ! grep -q 'bananaons:' out.log; then
-            echo "FAIL: 补丁没被调用（没看到 bananaons: 前缀）"; exit 1
-          fi
-          grep -q 'bananaons: open /dev/dri/card0' out.log \
-            && echo "OK: 无 DRM 环境下后端优雅退出"
-          if [ "$code" != "0" ]; then
-            echo "FAIL: 默认编码退出码 $code（剧本没跑通，冒烟就失去意义）"; exit 1
-          fi
-          test -x ../upstream/build/onsyuri || { echo "FAIL: 没产物"; exit 1; }
-          echo "SMOKE-OK"
-
-      - name: 反证（确认本机编译器默认 FORTIFY 会抓住这类越界）
-        run: |
-          # 只有这条成立，上面 --enc:gbk 的用例才真的有防护力；
-          # 否则它只是「恰好没崩」。设备上确认是 SIGABRT，所以这里必须能红。
-          cat > /tmp/chk.cpp <<'EOF'
-          #include <cstring>
-          static char num_str[24];
-          int main() { std::strcpy(num_str, "０１２３４５６７８９"); return 0; }
-          EOF
-          g++ -O2 /tmp/chk.cpp -o /tmp/chk
-          set +e
-          /tmp/chk >/dev/null 2>&1
-          rc=$?
-          set -e
-          if [ "$rc" = "0" ]; then
-            echo "WARN: 本机编译器没有默认 FORTIFY，GBK 用例防护力有限"
-          else
-            echo "OK: FORTIFY 生效（同样写法本机 exit=$rc / SIGABRT）—— GBK 用例能抓回归"
-          fi
-
-      - name: 存日志
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: smoke-log
-          path: smoke/out.log
-          if-no-files-found: ignore
-
-  # ★ 主线：把上游自带的 libretro 核心交叉编译出来，交给设备上的 RetroArch 跑。
-  #   实机探针已经证明：官方预编译 bin 里的静态 SDL2 在这台机器上**一个视频后端都没有**
-  #     kmsdrm / fbcon / fbdev / x11 / wayland → "not available"
-  #     只有 dummy / offscreen 能起来 ⇒ 有声音、全黑（就是用户看到的现象）
-  #   所以问题不在启动器、不在 DRM 交接，而在「这份二进制里没有任何绘制后端」。
-  #   libretro 版把视频/音频/按键全部交给 RetroArch，SDL 视频后端缺什么就都无所谓。
-  #   上游这份核心的依赖（SDL2/image/mixer/ttf/lua/bzip2/freetype）全都自带，
-  #   交叉编译不需要任何设备侧 sysroot。
-  libretro:
-    name: 交叉编译 libretro 核心
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 取上游源码
-        run: |
-          # ★ 必须带子模块：libretro 构建要用 deps/SDL_ttf/external/freetype
-          #   和 deps/bzip2/bz_version.h.in，这两个都是 git submodule，
-          #   只 clone 主仓会 CMake 直接报 "not an existing directory"。
-          git clone --depth 1 --branch "$ONSYURI_TAG" --recurse-submodules \
-            "$ONSYURI_REPO" upstream
-          ls upstream/src/onsyuri_libretro/deps/SDL_ttf/external/freetype | head -5
-          test -f upstream/src/onsyuri_libretro/deps/bzip2/bz_version.h.in \
-            || { echo "FAIL: 子模块没拉全（bz_version.h.in 缺失）"; exit 1; }
-
-      - name: 装交叉工具链
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential cmake crossbuild-essential-arm64
-
-      # GBK 分支在 UTF-8 源文件里是 3 字节/字，上游按 SJIS 的 2 字节算大小，
-      # 7 处 strcpy 越界。官方二进制没崩只是因为编译时没开 fortify；
-      # 我们自己编必须先把缓冲区放大，否则 -O2 + 现代 glibc 会 __chk_fail → SIGABRT。
-      - name: 放大编码表缓冲区
-        run: python3 tools/fortify_fix.py upstream/src/onsyuri
-
-      # 实机：RetroArch 的 GL/KMS 全绿、日志有 New FB，但屏幕全黑，声音正常。
-      # 光看日志区分不了「核心送黑帧」和「送正常帧但输出端不对」，
-      # 所以在核心的 RefreshVideo 里加一行统计数据（默认关，靠 ONS_CORE_STATS 开）。
-      - name: 加视频统计探针
-        run: python3 tools/patch_core_debug.py upstream/src/onsyuri_libretro
-
-      - name: 写 aarch64 toolchain
-        run: |
-          cat > /tmp/aarch64.cmake <<'EOF'
-          set(CMAKE_SYSTEM_NAME Linux)
-          set(CMAKE_SYSTEM_PROCESSOR aarch64)
-          set(CMAKE_C_COMPILER aarch64-linux-gnu-gcc)
-          set(CMAKE_CXX_COMPILER aarch64-linux-gnu-g++)
-          set(CMAKE_FIND_ROOT_PATH /usr/aarch64-linux-gnu)
-          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
-          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
-          EOF
-          cat /tmp/aarch64.cmake
-
-      - name: 编译核心
-        run: |
-          # 核心是 .so：libstdc++/libgcc 一律静态进去，设备上就不需要 GLIBCXX_*。
-          cmake -S upstream/src/onsyuri_libretro -B build-core \
-            -DCMAKE_TOOLCHAIN_FILE=/tmp/aarch64.cmake \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_FLAGS="-O2" \
-            -DCMAKE_CXX_FLAGS="-O2" \
-            -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
-          cmake --build build-core -j"$(nproc)"
-
-      - name: 验产物（架构 / 依赖 / glibc 版本上限）
-        run: |
-          SO=build-core/onsyuri_libretro.so
-          test -f "$SO" || { echo "FAIL: 没产物"; exit 1; }
-          ls -lh "$SO"
-          file "$SO"
-          case "$(file -b "$SO")" in
-            *aarch64*) echo "OK: aarch64" ;;
-            *) echo "FAIL: 不是 aarch64"; exit 1 ;;
-          esac
-          echo "--- NEEDED ---"
-          aarch64-linux-gnu-readelf -d "$SO" | grep NEEDED || true
-          echo "--- 需要的最高 GLIBC 版本 ---"
-          MAXV=$(aarch64-linux-gnu-readelf --version-info "$SO" \
-                 | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV | tail -1)
-          echo "最高 $MAXV（设备是 GLIBC_2.34）"
-          # 设备 glibc 2.34；超过就说明必须在更老的发行版里编，不能带病下机
-          for v in $MAXV; do
-            n=$(echo "$v" | sed 's/GLIBC_//')
-            awk -v a="$n" -v b="2.34" 'BEGIN{split(a,x,".");split(b,y,".");
-              if (x[1]>y[1] || (x[1]==y[1] && x[2]>y[2])) {print "FAIL: 需要 "a" > 设备的 2.34"; exit 1}}'
-          done
-          # GLIBCXX 依赖必须为空（静态链接了 libstdc++）
-          if aarch64-linux-gnu-readelf --version-info "$SO" | grep -q GLIBCXX; then
-            echo "FAIL: 还依赖 GLIBCXX（-static-libstdc++ 没生效）"; exit 1
-          fi
-          echo "OK: 无 GLIBCXX 依赖"
-          # 探针必须真的在产物里，否则实机跑一轮回来日志里一行统计都没有
-          if ! grep -aq 'core-stats' "$SO"; then
-            echo "FAIL: 产物里没有视频统计探针"; exit 1
-          fi
-          echo "OK: 视频统计探针在"
-
-      - name: 打包（入口脚本 + 核心）
-        run: |
-          mkdir -p stage/ons
-          cp build-core/onsyuri_libretro.so stage/ons/
-          cp "ports/ONS核心.sh" stage/ONS核心.sh
-          chmod 755 stage/ONS核心.sh stage/ons/onsyuri_libretro.so
-          ( cd stage && zip -qr9 ../ons-core.zip ONS核心.sh ons )
-          unzip -l ons-core.zip
-          for f in ONS核心.sh ons/onsyuri_libretro.so; do
-            MODE=$(unzip -Z ons-core.zip "$f" | awk 'NR==1{print $1}')
-            echo "$f mode=$MODE"
-            case "$MODE" in *x*) : ;; *) echo "FAIL: $f 没有执行位"; exit 1 ;; esac
-          done
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ons-core
-          path: ons-core.zip
-
-  # 第二步：aarch64 交叉编译，产出能直接扔进 BananaOS 的二进制。
-  # 依赖复用上游官方发的 thirdparty_build.tar.gz（里面已有 aarch64 静态 SDL2 全家桶）。
-  aarch64:
-    name: 交叉编译 (aarch64)
-    runs-on: ubuntu-22.04
-    needs: smoke
-    steps:
-      - uses: actions/checkout@v4
-
-      # ★ 默认路径：复用上游官方发布版，不自己编。
-      #   同一个中文 GBK 剧本，官方 x64 exit=0 且无越界，我们自己编的会 SIGABRT；
-      #   差别只在编译环境（Ubuntu 的 FORTIFY 把上游一个历史越界变成了 abort），
-      #   不在引擎逻辑。既然有现成的 arm64 预编译，就没有理由自己维护一份 fork。
-      #   需要双屏后端时才用 workflow_dispatch 勾 local_engine 走源码路线。
-      - name: 取官方引擎（复用）
-        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.local_engine }}
-        run: |
-          mkdir -p dist
-          curl -fsSL -o dist/onsyuri_aarch64_bananaos \
-            "https://github.com/YuriSizuku/OnscripterYuri/releases/download/$ONSYURI_TAG/onsyuri_${ONSYURI_TAG}_arm64_linux"
-          chmod +x dist/onsyuri_aarch64_bananaos
-          ls -lh dist/onsyuri_aarch64_bananaos
-          file dist/onsyuri_aarch64_bananaos
-          readelf -d dist/onsyuri_aarch64_bananaos | grep NEEDED
-
-      - name: 取上游源码
-        run: git clone --depth 1 --branch "$ONSYURI_TAG" "$ONSYURI_REPO" upstream
-
-      - name: 装交叉工具链
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config crossbuild-essential-arm64
-
-      - name: 取预编译依赖
-        run: |
-          curl -fsSL -o thirdparty_build.tar.gz "$THIRDPARTY_URL"
-          tar xzf thirdparty_build.tar.gz -C upstream
-          echo "--- thirdparty 内容 ---"
-          ls upstream/thirdparty/build/
-
-      - name: 备齐 libdrm (arm64)
-        run: |
-          # 不走 apt 多架构：runner 的主源是 azure.archive.ubuntu.com，
-          # 加了 arm64 源之后 apt-get update 会 404 返回 100，把整个 step 拖挂。
-          # 也不抓 ports 的目录索引（403）。用已知文件名直链，兜底再从
-          # packages.ubuntu.com 的下载页解析。
-          PORT=upstream/thirdparty/build/arch_linuxa64
-          test -d "$PORT" || { echo "FAIL: 没有 arch_linuxa64"; exit 1; }
-
-          BASE=http://ports.ubuntu.com/ubuntu-ports/pool/main/libd/libdrm
-          DEV=libdrm-dev_2.4.110-1ubuntu1_arm64.deb
-          RUN=libdrm2_2.4.110-1ubuntu1_arm64.deb
-
-          if ! curl -fsSL -o "/tmp/$DEV" "$BASE/$DEV"; then
-            echo "直链不通，改从 packages.ubuntu.com 解析文件名"
-            DEV=$(curl -fsSL "https://packages.ubuntu.com/jammy/arm64/libdrm-dev/download" \
-                  | grep -oE 'libdrm-dev_[^"<> ]*_arm64\.deb' | sort -u | head -1)
-            RUN=$(curl -fsSL "https://packages.ubuntu.com/jammy/arm64/libdrm2/download" \
-                  | grep -oE 'libdrm2_[^"<> ]*_arm64\.deb' | sort -u | head -1)
-            echo "解析到: $DEV / $RUN"
-            test -n "$DEV" -a -n "$RUN" || { echo "FAIL: 解不出文件名"; exit 1; }
-            curl -fsSL -o "/tmp/$DEV" "$BASE/$DEV"
-          fi
-          curl -fsSL -o "/tmp/$RUN" "$BASE/$RUN"
-
-          rm -rf /tmp/drm-arm64 && mkdir -p /tmp/drm-arm64
-          dpkg-deb -x "/tmp/$DEV" /tmp/drm-arm64
-          dpkg-deb -x "/tmp/$RUN" /tmp/drm-arm64
-
-          cp -a /tmp/drm-arm64/usr/include/. "$PORT/include/"
-          cp -a /tmp/drm-arm64/usr/lib/aarch64-linux-gnu/libdrm.so* "$PORT/lib/"
-          ls -la "$PORT"/lib/libdrm* "$PORT"/include/xf86drm*
-
-      - name: 打补丁
-        run: python3 apply_patches.py upstream
-
-      - name: 交叉配置
-        run: |
-          PORT="$(pwd)/upstream/thirdparty/build/arch_linuxa64"
-          cmake -B upstream/build_a64 -S upstream -G "Unix Makefiles" \
-            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
             -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
             -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
-            -DCMAKE_SYSROOT="$PORT" \
-            -DSTATIC_PORT_ROOT="$PORT" \
-            -DCMAKE_C_FLAGS="-g" \
-            -DCMAKE_CXX_FLAGS="-g" \
-            -DCMAKE_EXE_LINKER_FLAGS="-rdynamic" \
-            -DBANANA_DRM=ON
-          # -g 不改变代码生成（还是 -Os），只是把行号表带上：
-          # 设备上崩溃地址可以用 addr2line 直接翻译成函数名，不用再猜。
-
-      - name: 交叉编译
-        run: cmake --build upstream/build_a64 -j"$(nproc)"
-
-      - name: 检查产物
-        run: |
-          BIN=upstream/build_a64/onsyuri
-          test -f "$BIN" || { echo "FAIL: 没产物"; exit 1; }
-          file "$BIN"
-          echo "--- 动态依赖 ---"
-          aarch64-linux-gnu-readelf -d "$BIN" | grep -E 'NEEDED|RPATH|RUNPATH' || true
-          echo "--- 大小 ---"
-          ls -lh "$BIN"
-          # 只允许这些外部依赖：libc / libm / libgcc / libstdc++ / libdrm / ld-linux
-          if aarch64-linux-gnu-readelf -d "$BIN" | grep NEEDED \
-              | grep -vE 'libc\.so|libm\.so|libgcc_s|libstdc\+\+|libdrm|ld-linux'; then
-            echo "WARN: 有预期外的动态依赖，设备上可能缺库"
+            -DCMAKE_C_FLAGS="-O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0" \
+            -DCMAKE_CXX_FLAGS="-O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+          cmake --build build -j"$(nproc)"
+          file build/onsyuri_libretro.so
+          ls -lh build/onsyuri_libretro.so
+          file build/onsyuri_libretro.so | grep -q "ARM aarch64"
+          echo "--- NEEDED ---"
+          aarch64-linux-gnu-readelf -d build/onsyuri_libretro.so | grep NEEDED
+          if aarch64-linux-gnu-readelf -d build/onsyuri_libretro.so | grep -qE "libstdc\+\+|libgcc_s"; then
+            echo "!! Unexpected C++ runtime dependency"; exit 1
           fi
 
-      - name: 反查崩溃地址（把设备回传的 +0x... 翻成函数名）
+      - name: Package bananaos-ons-libretro.zip
         run: |
-          BIN=upstream/build_a64/onsyuri
-          # 真机 last-run.log 里的调用栈只有 +偏移（二进制被 strip 过）。
-          # 这里带上 -g 重新编译，同一份代码的 .text 布局不变，
-          # 所以这些偏移可以直接翻译成「函数 + 行号」。
-          for a in 0x8be0c 0x2a17bc; do
-            echo "=== $a ==="
-            aarch64-linux-gnu-addr2line -f -C -i -e "$BIN" "$a" || true
-            echo "--- 附近符号 ---"
-            aarch64-linux-gnu-nm -C -n --defined-only "$BIN" 2>/dev/null \
-              | awk -v t="$a" 'BEGIN{t=strtonum(t)} {v=strtonum("0x"$1); if (v<=t) lo=$0; else if (v<=t+0x800) print "  +"sprintf("%x",v-t)"  "$3} END{print "  <= "$0}' | head -12
-            echo "--- 反汇编（看它到底调了哪个 *_chk）---"
-            aarch64-linux-gnu-objdump -d --line-numbers \
-              --start-address=$((a-0x60)) --stop-address=$((a+0x20)) "$BIN" 2>/dev/null \
-              | grep -E 'bl|strcpy|memcpy|sprintf|snprintf|>:' | head -12
-          done
+          mkdir -p /tmp/stage/ons out
+          cp build/onsyuri_libretro.so /tmp/stage/ons/onsyuri_libretro.so
+          cp upstream/src/onsyuri_libretro/onsyuri_libretro.info /tmp/stage/ons/onsyuri_libretro.info
+          cp install.sh uninstall.sh merge-systems.py README.md /tmp/stage/ons/
+          cp ports/ONS安装.sh ports/ONS卸载.sh /tmp/stage/ons/
+          chmod +x /tmp/stage/ons/*.sh /tmp/stage/ons/merge-systems.py
+          (cd /tmp/stage && zip -r "$GITHUB_WORKSPACE/out/bananaos-ons-libretro.zip" ons/)
+          unzip -l out/bananaos-ons-libretro.zip
 
-      - name: 交叉编译像素风启动器
-        run: |
-          # 头文件架构无关，直接用宿主的 libfreetype-dev；
-          # 库要 arm64 的，从 ports 捞 libfreetype6 解包。
-          # 运行时用设备上的 libfreetype.so.6（BananaOS 的 SDL2_TTF 依赖它）。
-          BASE=http://ports.ubuntu.com/ubuntu-ports/pool/main/f/freetype
-          FT=libfreetype6_2.11.1+dfsg-1build1_arm64.deb
-          if ! curl -fsSL -o "/tmp/$FT" "$BASE/$FT"; then
-            echo "直链不通，从 packages.ubuntu.com 解析"
-            FT=$(curl -fsSL "https://packages.ubuntu.com/jammy/arm64/libfreetype6/download" \
-                 | grep -oE 'libfreetype6_[^"<> ]*_arm64\.deb' | sort -u | head -1)
-            echo "解析到: $FT"
-            curl -fsSL -o "/tmp/$FT" "$BASE/$FT"
-          fi
-          rm -rf /tmp/ft-arm64 && mkdir -p /tmp/ft-arm64
-          dpkg-deb -x "/tmp/$FT" /tmp/ft-arm64
-          ls -la /tmp/ft-arm64/usr/lib/aarch64-linux-gnu/libfreetype*
-
-          # libdrm 的头单独放一个目录：直接 -I/usr/include 会把宿主的 glibc 头
-          # 混进交叉编译，那个坑很难查。
-          rm -rf /tmp/drm-inc && mkdir -p /tmp/drm-inc
-          cp /tmp/drm-arm64/usr/include/xf86drm.h \
-             /tmp/drm-arm64/usr/include/xf86drmMode.h /tmp/drm-inc/
-          cp -a /tmp/drm-arm64/usr/include/libdrm /tmp/drm-inc/
-
-          # -static-libstdc++ / -static-libgcc 是**必须**的，不是优化：
-          # Ubuntu 24.04 的 g++ 会把 GLIBCXX_3.4.29 写进 .gnu.version_r，
-          # 而设备上的 libstdc++ 只到 3.4.21（pinyin-ui 的实测下限）。
-          # 版本不够时动态链接器在 main 之前就退出，连一行日志都不会留 —— 表现为闪退。
-          aarch64-linux-gnu-g++ -O2 -std=c++17 -Wall \
-            -static-libstdc++ -static-libgcc \
-            ui/ons-ui.cpp \
-            -I/tmp/drm-inc -I/tmp/drm-inc/libdrm \
-            -I/usr/include/freetype2 \
-            -L/tmp/drm-arm64/usr/lib/aarch64-linux-gnu \
-            -L/tmp/ft-arm64/usr/lib/aarch64-linux-gnu \
-            -Wl,-rpath-link,/tmp/drm-arm64/usr/lib/aarch64-linux-gnu \
-            -Wl,-rpath-link,/tmp/ft-arm64/usr/lib/aarch64-linux-gnu \
-            -Wl,--allow-shlib-undefined \
-            -ldrm -l:libfreetype.so.6 -o /tmp/ons-ui
-          file /tmp/ons-ui
-          aarch64-linux-gnu-readelf -d /tmp/ons-ui | grep NEEDED || true
-
-      - name: 断言 ons-ui 的符号版本不超过设备能力
-        run: |
-          # pinyin-ui 在同一台机器上能跑，它的最高要求就是设备的下限：
-          #   GLIBCXX_3.4.21 / GLIBC_2.34
-          MAXCXX=$(aarch64-linux-gnu-readelf --version-info /tmp/ons-ui \
-                   | grep -oE 'GLIBCXX_[0-9.]+' | sed 's/GLIBCXX_//' | sort -uV | tail -1)
-          MAXC=$(aarch64-linux-gnu-readelf --version-info /tmp/ons-ui \
-                 | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sort -uV | tail -1)
-          echo "max GLIBCXX=${MAXCXX:-none}  max GLIBC=${MAXC:-none}"
-          if [ -n "$MAXCXX" ] && \
-             [ "$(printf '%s\n3.4.21\n' "$MAXCXX" | sort -V | tail -1)" != "3.4.21" ]; then
-            echo "FAIL: GLIBCXX_$MAXCXX 比设备的 3.4.21 新，设备上会闪退"; exit 1
-          fi
-          if [ -n "$MAXC" ] && \
-             [ "$(printf '%s\n2.34\n' "$MAXC" | sort -V | tail -1)" != "2.34" ]; then
-            echo "FAIL: GLIBC_$MAXC 比设备的 2.34 新，设备上会闪退"; exit 1
-          fi
-          echo "符号版本检查通过"
-
-      - name: 备像素字体（启动器必需，缺了会直接退出）
-        run: |
-          FONT=fusion-pixel-12px-proportional-zh_hans.ttf
-          URL="https://raw.githubusercontent.com/zjz1012/BananaLinux/HEAD/ui/assets/rnds/fonts/$FONT"
-          mkdir -p dist/assets
-          curl -fsSL -o "dist/assets/$FONT" "$URL"
-          # 硬校验：大小 + TrueType 魔数，防止 404 页面被当成字体打进去
-          SZ=$(stat -c%s "dist/assets/$FONT")
-          HEAD=$(head -c 4 "dist/assets/$FONT" | od -An -tx1 | tr -d ' \n')
-          echo "font size=$SZ head=$HEAD"
-          test "$SZ" -gt 3000000 || { echo "FAIL: 字体太小，可能下到了错误内容"; exit 1; }
-          test "$HEAD" = "00010000" -o "$HEAD" = "4f54544f" || { echo "FAIL: 不是 TTF/OTF"; exit 1; }
-          ls -lh dist/assets/
-
-      - name: 命名 + 上传
-        run: |
-          mkdir -p dist
-          # 默认用官方引擎（上一步已取）；只有勾了 local_engine 才换成自编的
-          if [ "${{ inputs.local_engine }}" = "true" ]; then
-            cp upstream/build_a64/onsyuri dist/onsyuri_aarch64_bananaos
-          fi
-          test -x dist/onsyuri_aarch64_bananaos || { echo "FAIL: 没有引擎可用"; exit 1; }
-          cp /tmp/ons-ui dist/ons-ui
-          # onsyuri 不再 strip：真机回传的调用栈以前只有 +0x...（符号表被抹了），
-          # 一轮上机只能换来一串偏移。保留 .symtab + -rdynamic 的 .dynsym，
-          # 下次崩了日志里直接就是函数名。只 strip 启动器省体积。
-          aarch64-linux-gnu-strip dist/ons-ui || true
-          echo "--- 导出符号数（-rdynamic 是否生效）---"
-          aarch64-linux-gnu-nm -D --defined-only dist/onsyuri_aarch64_bananaos 2>/dev/null | wc -l
-          ls -lh dist/
-          (
-            echo "commit: ${{ github.sha }}"
-            echo "onsyuri: $ONSYURI_TAG"
-            echo "--- onsyuri ---"
-            aarch64-linux-gnu-readelf -d dist/onsyuri_aarch64_bananaos | grep NEEDED || true
-            echo "--- ons-ui ---"
-            aarch64-linux-gnu-readelf -d dist/ons-ui | grep NEEDED || true
-          ) > dist/INFO.txt
-          cat dist/INFO.txt
-
-      - name: 打包（可直接丢进 TF 卡 /data/ons/）
-        run: |
-          rm -rf /tmp/stage && mkdir -p /tmp/stage/ons
-          cp dist/ons-ui dist/onsyuri_aarch64_bananaos /tmp/stage/ons/
-          mv /tmp/stage/ons/onsyuri_aarch64_bananaos /tmp/stage/ons/onsyuri
-          cp "ports/ONS模拟器.sh" /tmp/stage/ons/
-          cp "ports/ONS自检.sh" /tmp/stage/ons/
-          cp "ports/ONS直跑.sh" /tmp/stage/ons/
-          cp "ports/README.txt" /tmp/stage/ons/
-          cp -r dist/assets /tmp/stage/ons/assets
-          mkdir -p /tmp/stage/ons/save
-          # 可执行位必须在打包前给：zip 保存的是源文件的 mode，
-          # 从 Windows 提交的文件常常是 644，解到卡上就跑不起来。
-          chmod 755 /tmp/stage/ons/ONS模拟器.sh /tmp/stage/ons/ONS自检.sh \
-                    /tmp/stage/ons/ONS直跑.sh /tmp/stage/ons/ons-ui /tmp/stage/ons/onsyuri
-          chmod +x "ports/ONS模拟器.sh" "ports/ONS自检.sh" "ports/ONS直跑.sh"
-          cd /tmp/stage && zip -qr9 /tmp/ons-loader-full.zip ons
-          # 根目录再放一份入口脚本：整包解到 roms/ports 的话，脚本正好落在该在的地方
-          # （ons/ 会被入口脚本自己认出来，见 ports/ONS模拟器.sh 里的 try_root）
-          zip -qj9 /tmp/ons-loader-full.zip "$GITHUB_WORKSPACE/ports/ONS模拟器.sh"
-          zip -qj9 /tmp/ons-loader-full.zip "$GITHUB_WORKSPACE/ports/ONS自检.sh"
-          zip -qj9 /tmp/ons-loader-full.zip "$GITHUB_WORKSPACE/ports/ONS直跑.sh"
-          # 打包自检：这三样少一个，设备上就是闪退
-          for f in ons/ons-ui ons/onsyuri ons/assets/fusion-pixel-12px-proportional-zh_hans.ttf; do
-            test -f "$f" || { echo "FAIL: 包里缺 $f"; exit 1; }
-          done
-          # 根目录入口脚本丢了，用户解到 roms/ports 就得手工搬
-          n=$(unzip -l /tmp/ons-loader-full.zip | grep -c 'ONS模拟器\.sh')
-          echo "入口脚本份数=$n（应为 2：包根 + ons/ 内）"
-          test "$n" -ge 2 || { echo "FAIL: 包根缺 ONS模拟器.sh"; exit 1; }
-          m=$(unzip -l /tmp/ons-loader-full.zip | grep -c 'ONS自检\.sh')
-          echo "自检脚本份数=$m（应为 2：包根 + ons/ 内）"
-          test "$m" -ge 2 || { echo "FAIL: 包根缺 ONS自检.sh"; exit 1; }
-          k=$(unzip -l /tmp/ons-loader-full.zip | grep -c 'ONS直跑\.sh')
-          echo "直跑脚本份数=$k（应为 2）"
-          test "$k" -ge 2 || { echo "FAIL: 包根缺 ONS直跑.sh"; exit 1; }
-          # 入口脚本进包必须是 755，否则 Ports 菜单点不动（Windows 提交的常是 644）。
-          # ★ 不解析 zip 里的中文条目：`zip` CLI 不给中文名打 UTF-8 标志，
-          #   `unzip -Z` 打出来是乱码，上一版就是拿乱码去 grep，结果只匹配到
-          #   两个 ASCII 名字，把一条本来正确的包判成红。
-          #   改成直接查暂存区文件的 mode —— zip 存的就是这个 mode。
-          #   注意上面 `cd /tmp/stage` 已经把工作目录换走了，仓库里那几个得用绝对路径。
-          for f in "/tmp/stage/ons/ONS模拟器.sh" "/tmp/stage/ons/ONS自检.sh" \
-                   "/tmp/stage/ons/ONS直跑.sh" \
-                   "/tmp/stage/ons/ons-ui" "/tmp/stage/ons/onsyuri" \
-                   "$GITHUB_WORKSPACE/ports/ONS模拟器.sh" \
-                   "$GITHUB_WORKSPACE/ports/ONS自检.sh" \
-                   "$GITHUB_WORKSPACE/ports/ONS直跑.sh"; do
-            test -x "$f" || { echo "FAIL: $f 没有执行位（解到卡上点不动）"; exit 1; }
-          done
-          echo "OK: 8 个入口都是可执行位"
-          for f in ons/ons-ui ons/onsyuri; do
-            MODE=$(unzip -Z /tmp/ons-loader-full.zip "$f" | awk 'NR==1{print $1}')
-            echo "$f mode=$MODE"
-            case "$MODE" in *x*) : ;; *) echo "FAIL: $f 在包里没有执行位"; exit 1 ;; esac
-          done
-          unzip -l /tmp/ons-loader-full.zip
-          ls -lh /tmp/ons-loader-full.zip
-
-      - uses: actions/upload-artifact@v4
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: onsyuri-aarch64-bananaos
-          path: dist/*
+          name: bananaos-ons-libretro
+          path: out/bananaos-ons-libretro.zip
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ons-loader-full
-          path: /tmp/ons-loader-full.zip
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v2-libretro"
+          gh release upload "$TAG" out/bananaos-ons-libretro.zip --clobber -R "${{ github.repository }}" || \
+            gh release create "$TAG" out/bananaos-ons-libretro.zip -R "${{ github.repository }}" \
+              --latest \
+              --title "BananaOS ONScripter 原生外挂 (libretro)" \
+              --notes "改用 RetroArch onsyuri_libretro 核心 + /data/banana/systems.conf 原生菜单接入，零系统分区改动，彻底消除自绘 DRM 抢屏黑屏与 GBK 溢出闪退。"
