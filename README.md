@@ -1,59 +1,50 @@
-# bananaos-ons — BananaOS ONScripter 原生菜单外挂（libretro）
+# ONScripter Yuri — BananaOS Store App
 
-**[⬇ 下载最新 bananaos-ons-libretro.zip](https://github.com/zjz1012/bananaos-ons/releases/latest/download/bananaos-ons-libretro.zip)**（含编好的 aarch64 `onsyuri_libretro.so`，解压即用）
+<p>
+  <img src="assets/icon-256.png" width="72" align="left" style="margin-right: 14px;" alt="ONScripter Yuri" />
+  <b>BananaOS 官方商店适配版 ONScripter 视觉小说引擎（<code>onsyuri_libretro</code>）</b><br/>
+  纯 <code>/data</code> 安装、零系统分区改动、自动接入 BananaOS 原生 <b>ONScripter</b> 机种菜单。<br/>
+  <a href="https://github.com/zjz1012/bananaos-ons/releases/latest"><b>⬇ 前往 Releases 下载最新商店安装包（bananaos-ons-2.0.0-aarch64.zip）</b></a>
+</p>
 
-## 干什么用
+<br clear="left"/>
 
-为 BananaOS（Anbernic RG DS / RG DS Plus）增加 **ONScripter** 视觉小说机种支持，**零系统分区改动、无需重编固件、可一键还原**。
+![ONScripter 预览](store/apps/onsyuri/screen.png)
 
-## 技术路线
+## 简介
 
-采用 **RetroArch libretro 核心 + `/data/banana/systems.conf` 原生接入**（不再自绘 DRM/KMS 启动器，彻底消除抢屏黑屏与闪退）：
+基于上游 [ONScripter-Yuri](https://github.com/YuriSizuku/OnscripterYuri) 官方 `onsyuri_libretro` 核心交叉编译（aarch64，静态链接 C++ 运行时与全部依赖），专为 **Anbernic RG DS / RG DS Plus（BananaOS 0.7.0+）** 打造：
 
-- **引擎核心**：基于 [ONScripter-Yuri](https://github.com/YuriSizuku/OnscripterYuri) 官方 `onsyuri_libretro` 交叉编译为 aarch64 `onsyuri_libretro.so`，并修复了中文 GBK 三字节缓冲区溢出闪退问题。
-- **原生集成**：安装脚本仅在 `/data` 分区写入核心与 `[ons]` 配置，直接复用 BananaOS 主菜单的游戏列表、封面、RetroArch 渲染、手柄映射、着色器与热键退出。
+- **原生菜单集成**：安装后自动在 `/data/banana/systems.conf` 注册 **ONScripter** 机种，直接复用 BananaOS 原生游戏列表、封面、着色器、手柄映射与热键退出。
+- **中文 GBK 溢出修复**：放大上游 `coding2utf16` 静态缓冲区并关闭 `FORTIFY_SOURCE` 误杀，解决中文视觉小说进游戏闪退问题。
+- **性能档位优化**：默认启用 `perf = performance`，保障画面与音频流畅运行。
+- **零系统分区改动**：全部文件位于 `/data`，刷机升级不丢失，支持一键干净卸载。
 
-## 使用教程
+## 安装方式
 
-### 1. 部署与安装（免 SSH）
+### 方式一：BananaOS 商店在线安装（推荐）
 
-1. 下载并解压 `bananaos-ons-libretro.zip`。
-2. 将 `ons` 整个目录复制到 TF 卡的 `roms/ports/ons/`。
-3. 将 `ons/ONS安装.sh` 和 `ons/ONS卸载.sh` 复制到 `roms/ports/` 下。
-4. 在掌机 **Ports** 中点一次「**ONS安装**」，完成后**重启一次菜单**即可在主界面看到 **ONScripter** 机种。
+在掌机 **商店（Store）** 中搜索 **ONScripter Yuri** 直接安装，安装脚本会自动写入核心并注册 `[ons]` 机种。装完后**重启一次菜单**即可在主界面看到 **ONScripter**。
 
-> （如使用 SSH，也可直接运行 `sh /data/roms/ports/ons/install.sh`）
+### 方式二：离线手动安装（免 SSH）
 
-### 2. 放游戏与游玩
+1. 前往 [Releases](https://github.com/zjz1012/bananaos-ons/releases/latest) 下载 `bananaos-ons-2.0.0-aarch64.zip` 并解压。
+2. 将解压出的 `ons` 整个文件夹复制到 TF 卡的 **`roms/ports/ons/`**。
+3. 将 `ons/ONS安装.sh` 和 `ons/ONS卸载.sh` 复制到 **`roms/ports/`** 下。
+4. 插回掌机，在 **Ports** 中点击一次「**ONS安装**」，完成后**重启一次菜单**即可生效。
 
-- 将 ONS 游戏文件夹放到 TF 卡的 **`roms/ons/<游戏名>/`**（目录内需包含 `nscript.dat` 或 `0.txt`）。
-- 在主界面进入 **ONScripter**，直接选择游戏启动即可。
+> 如使用 SSH，也可直接执行 `sh /data/roms/ports/ons/install.sh`。
 
-### 3. 卸载与日志
+## 放游戏与游玩
 
-- **卸载**：在 Ports 中点一次「**ONS卸载**」（或运行 `sh /data/ons/uninstall.sh`），自动还原 `systems.conf` 与 `settings.conf`，不会删除 `/roms/ons` 下的游戏与存档。
-- **日志**：安装/卸载日志会写入 TF 卡根目录 `roms/ons-install.log`。
+1. 将 ONS 游戏文件夹放入 TF 卡的 **`roms/ons/<游戏名>/`**（目录内需包含 `nscript.dat` 或 `0.txt`）。
+2. 在掌机主界面进入 **ONScripter** 机种，直接选择游戏即可通过 RetroArch 启动游玩。
 
-## 卡顿（为什么，以及怎么办）
+## 卸载与日志
 
-ONS 是**视觉小说**，全程没有视频码流，硬解码单元（VPU）一次也用不上；每帧的成本是
-「引擎在 CPU 上用 SDL 软件合成整幅画面 → 交给 RetroArch → GPU 缩放上屏」。
-现在的汉化游戏普遍是 **1280×720** 素材，一秒 60 帧就是每秒 5500 万像素的软件合成，
-这才是这台机器吃力（以及 RetroArch 之外的掌机也吃力）的地方。
+- **一键卸载**：在 Ports 中点击「**ONS卸载**」，或运行 `sh /data/ons/uninstall.sh`（自动还原 `systems.conf` 与 `settings.conf`，**不会删除** `/roms/ons` 下的游戏与存档）。
+- **安装日志**：离线安装/卸载日志写入 TF 卡 `roms/ons-install.log`。
 
-最容易被忽略的一环是**频率档**：`systems.conf` 的 `perf` 决定跑游戏时 CPU 怎么调频。
+## 许可证
 
-| perf | 行为 | 适合 |
-|---|---|---|
-| `balanced` | schedutil 顶到最高频，**没有下限** | 负载连续的模拟器 |
-| `steady` | schedutil + 1104MHz 下限 | RetroArch 两帧交换时"会睡着"的系统（BananaOS 给 PSX/街机用的就是它） |
-| `performance` | 钉死最高频，GPU 也 performance | 纯 CPU 软件渲染、负载一阵一阵的（ONS 就是） |
-
-早期版本这里写的是 `perf = balanced`，帧间空闲时核会掉到 408~600MHz，
-下一帧 720p 的软件合成从 400MHz 起步，于是**每一帧都迟到**——手感就是"整体发涩、很卡"。
-本版改为 `perf = performance`；介意发热/耗电、或确认够用之后，把
-`/data/banana/systems.conf` 里 `[ons]` 的 `perf` 改成 `steady` 即可（改完重进一次菜单）。
-
-想自己量一下再决定：游戏里按 **F**（或 L3）打开游戏菜单 → 设置 → 屏幕显示 → **显示帧率**。
-FPS 稳定 60 还觉得卡 → 瓶颈不在算力；FPS 掉到 40 上下 → 就是上面这条，或者游戏本身特效重。
-
+GPL-2.0-only（遵循上游 ONScripter-Yuri 开源协议）。
