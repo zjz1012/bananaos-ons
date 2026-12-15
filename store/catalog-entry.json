@@ -1,0 +1,56 @@
+{
+  "id": "onsyuri",
+  "name": "ONScripter Yuri",
+  "tile": "ONScripter",
+  "kind": "app",
+  "developer": "Zhimiao",
+  "genre": "Emulator",
+  "players": "1",
+  "releasedate": "20261215T090000",
+  "accent": "#7AA2F7",
+  "summary": "ONScripter visual novel engine (onsyuri_libretro) integrated into the BananaOS shelf.",
+  "description": "Adds ONScripter visual novel support to BananaOS via the ONScripter-Yuri libretro core (onsyuri_libretro) with GBK Chinese buffer-overflow fixes. Installing from the Store copies the core into /data/retroarch/cores/ and registers an ONScripter shelf entry in /data/banana/systems.conf without touching the system partition. Put your visual novel folders (containing nscript.dat or 0.txt) in roms/ons/<game>/, restart the menu once, and launch games directly from the native ONScripter shelf using RetroArch.",
+  "icon": "apps/onsyuri/icon.png",
+  "screenshots": [
+    "apps/onsyuri/screen.png"
+  ],
+  "devices": [
+    "rgds",
+    "rgds-plus"
+  ],
+  "requires": {
+    "bananaos": "0.7.0"
+  },
+  "release": {
+    "github": "zjz1012/bananaos-ons",
+    "tag_prefix": "v",
+    "asset": "bananaos-ons-{version}-aarch64.zip"
+  },
+  "package": {
+    "root": "ons",
+    "dest": "/storage/.config/rocknixds/onsyuri",
+    "check": "onsyuri_libretro.so",
+    "executable": [
+      "launch.sh",
+      "install.sh",
+      "uninstall.sh",
+      "merge-systems.py"
+    ],
+    "version_file": "VERSION",
+    "version_match": "([0-9]+[.][0-9]+[.][0-9]+)",
+    "setup": [
+      "/bin/sh",
+      "{dest}/install.sh"
+    ]
+  },
+  "menu": {
+    "system": "onsyuri",
+    "folder": "/storage/.config/rocknixds/apps/onsyuri",
+    "entry": "ONScripter.sh",
+    "launch": "launch.sh",
+    "ports": false,
+    "media": {
+      "image": "assets/icon-256.png"
+    }
+  }
+}

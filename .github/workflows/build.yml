@@ -15,6 +15,13 @@ jobs:
       - name: Checkout bananaos-ons
         uses: actions/checkout@v4
 
+      - name: Read VERSION
+        id: ver
+        run: |
+          V=$(tr -d '[:space:]' < VERSION)
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Building version $V"
+
       - name: Install aarch64 cross toolchain
         run: |
           sudo apt-get update
@@ -50,30 +57,35 @@ jobs:
             echo "!! Unexpected C++ runtime dependency"; exit 1
           fi
 
-      - name: Package bananaos-ons-libretro.zip
+      - name: Package Store zip
         run: |
-          mkdir -p /tmp/stage/ons out
+          VER="${{ steps.ver.outputs.version }}"
+          ASSET="bananaos-ons-${VER}-aarch64.zip"
+          mkdir -p /tmp/stage/ons/assets out
           cp build/onsyuri_libretro.so /tmp/stage/ons/onsyuri_libretro.so
           cp upstream/src/onsyuri_libretro/onsyuri_libretro.info /tmp/stage/ons/onsyuri_libretro.info
-          cp install.sh uninstall.sh merge-systems.py README.md /tmp/stage/ons/
+          cp VERSION launch.sh install.sh uninstall.sh merge-systems.py README.md /tmp/stage/ons/
+          cp assets/icon-256.png /tmp/stage/ons/assets/icon-256.png
           cp ports/ONS安装.sh ports/ONS卸载.sh /tmp/stage/ons/
           chmod +x /tmp/stage/ons/*.sh /tmp/stage/ons/merge-systems.py
-          (cd /tmp/stage && zip -r "$GITHUB_WORKSPACE/out/bananaos-ons-libretro.zip" ons/)
-          unzip -l out/bananaos-ons-libretro.zip
+          (cd /tmp/stage && zip -r "$GITHUB_WORKSPACE/out/${ASSET}" ons/)
+          unzip -l "out/${ASSET}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: bananaos-ons-libretro
-          path: out/bananaos-ons-libretro.zip
+          name: bananaos-ons-store
+          path: out/*.zip
 
       - name: Publish Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v2-libretro"
-          gh release upload "$TAG" out/bananaos-ons-libretro.zip --clobber -R "${{ github.repository }}" || \
-            gh release create "$TAG" out/bananaos-ons-libretro.zip -R "${{ github.repository }}" \
+          VER="${{ steps.ver.outputs.version }}"
+          TAG="v${VER}"
+          ASSET="out/bananaos-ons-${VER}-aarch64.zip"
+          gh release upload "$TAG" "$ASSET" --clobber -R "${{ github.repository }}" || \
+            gh release create "$TAG" "$ASSET" -R "${{ github.repository }}" \
               --latest \
-              --title "BananaOS ONScripter 原生外挂 (libretro)" \
-              --notes "改用 RetroArch onsyuri_libretro 核心 + /data/banana/systems.conf 原生菜单接入，零系统分区改动，彻底消除自绘 DRM 抢屏黑屏与 GBK 溢出闪退。"
+              --title "ONScripter Yuri v${VER} (BananaOS Store App)" \
+              --notes "BananaOS Store App package for ONScripter-Yuri (onsyuri_libretro, aarch64). Zero system partition changes; registers the native ONScripter shelf via /data/banana/systems.conf."
